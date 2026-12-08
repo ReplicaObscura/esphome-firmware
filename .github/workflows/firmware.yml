@@ -1,0 +1,117 @@
+name: Firmware
+
+# Builds each devices/*.yaml and publishes it to GitHub Pages as an
+# ESPHome update feed: https://replicaobscura.github.io/esphome-firmware/<file>/manifest.json
+# Runs when a device file changes, daily to pick up new vendor releases, or by hand.
+
+on:
+  push:
+    branches: [main]
+    paths: ["devices/**"]
+  schedule:
+    - cron: "17 10 * * *"  # daily, ~5 AM ET
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: firmware
+  cancel-in-progress: false
+
+jobs:
+  vendor:
+    name: Check vendor releases
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.bump.outputs.build }}
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bump vendor tags
+        id: bump
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          changed=$(python3 .github/scripts/bump_vendor.py)
+          if [ -n "$changed" ] || [ "${{ github.event_name }}" != "schedule" ]; then
+            echo build=true >> "$GITHUB_OUTPUT"
+          else
+            echo build=false >> "$GITHUB_OUTPUT"
+          fi
+      - name: Commit bump
+        id: commit
+        run: |
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -am "Vendor release: $(git diff --name-only | tr '\n' ' ')"
+            git push
+          fi
+          echo sha=$(git rev-parse HEAD) >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.file }}
+    needs: vendor
+    if: needs.vendor.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        file: [devices/voice-pe.yaml]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.vendor.outputs.sha }}
+      - name: Version
+        id: version
+        run: |
+          # <vendor tag>-<hash of our file>: identical config = identical
+          # version, so the device only offers an update when something changed.
+          tag=$(grep -oP 'github://\S+?@\K[\w.\-]+' "${{ matrix.file }}" | head -1)
+          hash=$(sha256sum "${{ matrix.file }}" | cut -c1-7)
+          stem=$(basename "${{ matrix.file }}" .yaml)
+          echo version="${tag:-0}-${hash}" >> "$GITHUB_OUTPUT"
+          echo stem="$stem" >> "$GITHUB_OUTPUT"
+          sed -i "s/version: dev /version: \"${tag:-0}-${hash}\" /" "${{ matrix.file }}"
+          grep -n 'version: "' "${{ matrix.file }}"
+      - name: Build
+        id: esphome
+        uses: esphome/build-action@v8.2.0
+        with:
+          yaml-file: ${{ matrix.file }}
+          complete-manifest: true
+          release-summary: "Build ${{ steps.version.outputs.version }}"
+          release-url: "${{ github.server_url }}/${{ github.repository }}/commits/main/${{ matrix.file }}"
+      - name: Stage
+        run: |
+          mkdir -p "site/${{ steps.version.outputs.stem }}"
+          cp -r "${{ steps.esphome.outputs.name }}"/* "site/${{ steps.version.outputs.stem }}/"
+          ls -la "site/${{ steps.version.outputs.stem }}"
+          cat "site/${{ steps.version.outputs.stem }}/manifest.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: site-${{ steps.version.outputs.stem }}
+          path: site
+
+  publish:
+    name: Publish to Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: site-*
+          merge-multiple: true
+          path: site
+      - run: touch site/.nojekyll && find site -type f
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

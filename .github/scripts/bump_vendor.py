@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Move each device's vendor package to the vendor's latest release tag.
+"""Move each device's vendor package to the vendor's latest release tag,
+and .github/esphome-version to the latest ESPHome release.
 
 A device file pins its vendor like this (tag after the @):
     vendor: github://esphome/home-assistant-voice-pe/home-assistant-voice.factory.yaml@26.9.0
@@ -45,4 +46,18 @@ for path in sorted(Path("devices").glob("*.yaml")):
     if new != text:
         path.write_text(new)
         changed.append(str(path))
+
+# ESPHome itself: devices without a vendor package (the Bluetooth proxies) are
+# rebuilt when a new ESPHome release comes out.
+ver_file = Path(".github/esphome-version")
+try:
+    with urllib.request.urlopen("https://pypi.org/pypi/esphome/json", timeout=30) as r:
+        latest_esphome = json.load(r)["info"]["version"]
+except Exception as e:
+    print(f"warning: pypi: {e}", file=sys.stderr)
+    latest_esphome = None
+if latest_esphome and ver_file.read_text().strip() != latest_esphome:
+    print(f"esphome {ver_file.read_text().strip()} -> {latest_esphome}", file=sys.stderr)
+    ver_file.write_text(latest_esphome + "\n")
+    changed.append(str(ver_file))
 print("\n".join(changed))

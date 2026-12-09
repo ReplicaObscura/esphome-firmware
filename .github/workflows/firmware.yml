@@ -7,7 +7,7 @@ name: Firmware
 on:
   push:
     branches: [main]
-    paths: ["devices/**"]
+    paths: ["devices/**", ".github/esphome-version"]
   schedule:
     - cron: "17 10 * * *"  # daily, ~5 AM ET
   workflow_dispatch:
@@ -60,7 +60,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        file: [devices/voice-pe.yaml]
+        file: [devices/voice-pe.yaml, devices/kitchen-esp32.yaml]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,8 +70,18 @@ jobs:
         run: |
           # <vendor tag>-<hash of our file>: identical config = identical
           # version, so the device only offers an update when something changed.
-          tag=$(grep -oP 'github://\S+?@\K[\w.\-]+' "${{ matrix.file }}" | head -1)
-          hash=$(sha256sum "${{ matrix.file }}" | cut -c1-7)
+          # Devices without a vendor package (Bluetooth proxies) use the
+          # ESPHome version instead, and their hash covers the shared base
+          # too, so a release or a common/ change offers an update.
+          esphome=$(cat .github/esphome-version)
+          tag=$(grep -oP 'github://\S+?@\K[\w.\-]+' "${{ matrix.file }}" | head -1 || true)
+          if [ -n "$tag" ]; then
+            hash=$(sha256sum "${{ matrix.file }}" | cut -c1-7)
+          else
+            tag="$esphome"
+            hash=$(cat "${{ matrix.file }}" devices/common/*.yaml .github/esphome-version | sha256sum | cut -c1-7)
+          fi
+          echo esphome="$esphome" >> "$GITHUB_OUTPUT"
           stem=$(basename "${{ matrix.file }}" .yaml)
           echo version="${tag:-0}-${hash}" >> "$GITHUB_OUTPUT"
           echo stem="$stem" >> "$GITHUB_OUTPUT"
@@ -82,6 +92,7 @@ jobs:
         uses: esphome/build-action@v8.2.0
         with:
           yaml-file: ${{ matrix.file }}
+          version: ${{ steps.version.outputs.esphome }}
           complete-manifest: true
           release-summary: "Build ${{ steps.version.outputs.version }}"
           release-url: "${{ github.server_url }}/${{ github.repository }}/commits/main/${{ matrix.file }}"

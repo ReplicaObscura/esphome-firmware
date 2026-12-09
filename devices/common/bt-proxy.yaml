@@ -1,0 +1,100 @@
+# Shared base for the ESP32 Bluetooth proxies (esp32dev boards), PUBLIC build.
+# Same as the Builder copy (home-assistant-config esphome/common/bt-proxy.yaml)
+# minus every secret, the pattern ESPHome's own ready-made proxy firmware uses:
+# - Wi-Fi is kept on the device (saved there; Improv over USB, or the open
+#   fallback hotspot that only appears when Wi-Fi is down, can change it).
+# - The API encryption key is kept on the device (Home Assistant sets it).
+# Each device file sets substitutions name, friendly_name and feed_manifest,
+# plus esphome.project (its version is stamped by the workflow).
+#
+# Needs the newer bootloader (sram1_as_iram): a brand-new board needs one USB
+# flash of a recent ESPHome first, or it will not boot.
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+    advanced:
+      # Generic flash driver only: saves IRAM (ESPHome install warning).
+      flash_chip: generic
+      # All 9 proxies read rev 3.0/3.1 in their logs (2026-12-09). A rev < 3
+      # board will NOT boot with this: remove it for older hardware.
+      minimum_chip_revision: "3.0"
+      # +40KB IRAM. Needs the newer bootloader: all 9 proxies were updated
+      # over Wi-Fi on 2026-12-09. A NEW board must get one USB flash first
+      # (or remove this line for it), or it will not boot.
+      sram1_as_iram: true
+
+logger:
+
+api:
+  encryption: {}
+
+ota:
+  - platform: esphome
+  - platform: http_request
+
+http_request:
+
+update:
+  - platform: http_request
+    id: update_http_request
+    name: Firmware
+    source: ${feed_manifest}
+
+wifi:
+  # Open fallback hotspot named after the device, only while Wi-Fi is down
+  ap:
+    ssid: ${name}
+
+improv_serial:
+
+# Makes the fallback hotspot useful: join it and a captive page lets you
+# enter new Wi-Fi details (without this the AP could not configure anything).
+captive_portal:
+
+esp32_ble_tracker:
+  scan_parameters:
+    duration: 60s
+    active: false
+
+bluetooth_proxy:
+  active: true
+
+button:
+  - platform: safe_mode
+    name: Safe mode boot
+    id: safe_mode_boot
+    entity_category: diagnostic
+
+sensor:
+  - platform: uptime
+    name: Uptime
+    id: device_uptime
+  - platform: wifi_signal
+    id: device_wifi_signal_db
+    name: "WiFi signal strength"
+    update_interval: 60s
+  - platform: copy
+    source_id: device_wifi_signal_db
+    device_class: ""
+    id: device_wifi_signal_percent
+    name: "WiFi signal strength (%)"
+    filters:
+      - lambda: return min(max(2 * (x + 100.0), 0.0), 100.0);
+    unit_of_measurement: "Signal %"
+    entity_category: "diagnostic"
+  - platform: internal_temperature
+    name: "Device temperature"
+    id: device_temperature
+
+light:
+  - platform: status_led
+    name: "Status Light"
+    id: status_light
+    pin: GPIO2
+    entity_category: diagnostic

@@ -1,0 +1,16 @@
+# Basement Bluetooth proxy, public build (no secrets: see common/bt-proxy.yaml).
+# Built by .github/workflows/firmware.yml; the device's own "Firmware" update
+# entity in Home Assistant installs it.
+
+substitutions:
+  name: basement-esp32
+  friendly_name: Basement ESP32
+  feed_manifest: https://replicaobscura.github.io/esphome-firmware/basement-esp32/manifest.json
+
+packages:
+  bt_proxy: !include common/bt-proxy.yaml
+
+esphome:
+  project:
+    name: replicaobscura.bt-proxy
+    version: dev # stamped by the workflow

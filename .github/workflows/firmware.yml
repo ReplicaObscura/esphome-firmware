@@ -60,7 +60,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        file: [devices/voice-pe.yaml, devices/kitchen-esp32.yaml]
+        file:
+          - devices/voice-pe.yaml
+          - devices/kitchen-esp32.yaml
+          - devices/basement-esp32.yaml
+          - devices/basement-workbench-esp32.yaml
+          - devices/bedroom-esp32.yaml
+          - devices/dining-room-esp32.yaml
+          - devices/garage-esp32.yaml
+          - devices/guest-room-esp32.yaml
+          - devices/living-room-esp32.yaml
+          - devices/studio-esp32.yaml
     steps:
       - uses: actions/checkout@v4
         with:

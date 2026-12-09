@@ -1,0 +1,47 @@
+# Bedroom Bluetooth proxy, public build (no secrets: see common/bt-proxy.yaml),
+# plus the Sonicare toothbrush bridge.
+# Built by .github/workflows/firmware.yml; the device's own "Firmware" update
+# entity in Home Assistant installs it.
+
+substitutions:
+  name: bedroom-esp32
+  friendly_name: Bedroom ESP32
+  feed_manifest: https://replicaobscura.github.io/esphome-firmware/bedroom-esp32/manifest.json
+
+packages:
+  bt_proxy: !include common/bt-proxy.yaml
+
+esphome:
+  project:
+    name: replicaobscura.bt-proxy
+    version: dev # stamped by the workflow
+
+# Philips Sonicare bridge (BLE client to the toothbrush)
+api:
+  # Lets the Sonicare bridge call Home Assistant actions
+  custom_services: true
+  homeassistant_services: true
+
+esp32:
+  framework:
+    version: 5.5.5
+
+external_components:
+  - source:
+      type: git
+      url: https://github.com/mtheli/philips_sonicare_ble
+      ref: master
+      path: esphome/components
+    components: [philips_sonicare]
+    refresh: 0s
+
+philips_sonicare:
+  - id: philips_sonicare_ble
+    connected:
+      name: "Sonicare Connected"
+    on_connect:
+      then:
+        - logger.log: "Connected to Sonicare"
+    on_disconnect:
+      then:
+        - logger.log: "Disconnected from Sonicare"

@@ -63,8 +63,27 @@ switch:
       - lambda: id(update_http_request).set_source_url("${feed_manifest}");
       - component.update: update_http_request
 
-# Later: "Hey Melody" goes here as an extra micro_wake_word model, e.g.
-# micro_wake_word:
-#   models:
-#     - model: https://replicaobscura.github.io/esphome-firmware/wake-words/hey_melody.json
-#       id: hey_melody
+# Our own "Hey Melody" wake word (microWakeWord, trained 2026-12-14 on
+# Lana's recordings + synthetic voices). Added next to the vendor models, so
+# Okay Nabu etc. stay available; pick the active one in Home Assistant
+# (device page > Wake word). Model files live in devices/wake_words/.
+# NOTE: the build version only hashes this file, so when the model files
+# change, touch something here (e.g. the date above) to get an update offer.
+micro_wake_word:
+  models:
+    - model: wake_words/hey_melody.json
+      id: hey_melody
+
+select:
+  # The vendor sensitivity select sets cutoffs per built-in model; add ours.
+  # Trainer calibration: 0.99 -> 94% recall, 0.21 false wakes/h (ambient).
+  - id: !extend wake_word_sensitivity
+    on_value:
+      - lambda: |-
+          if (x == "Slightly sensitive") {
+            id(hey_melody).set_probability_cutoff(253);  // 0.99 (trainer's calibrated cutoff)
+          } else if (x == "Moderately sensitive") {
+            id(hey_melody).set_probability_cutoff(242);  // 0.95
+          } else if (x == "Very sensitive") {
+            id(hey_melody).set_probability_cutoff(230);  // 0.90
+          }

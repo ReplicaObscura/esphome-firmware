@@ -63,8 +63,8 @@ switch:
       - lambda: id(update_http_request).set_source_url("${feed_manifest}");
       - component.update: update_http_request
 
-# Our own "Hey Melody" wake word (microWakeWord, trained 2026-12-14 on
-# Lana's recordings + synthetic voices). Added next to the vendor models, so
+# Our own "Hey Melody" wake word (microWakeWord, v2 retrained 2026-12-15 on
+# Lana's recordings + near-miss negatives + synthetic voices). Added next to the vendor models, so
 # Okay Nabu etc. stay available; pick the active one in Home Assistant
 # (device page > Wake word). Model files live in devices/wake_words/.
 # NOTE: the build version only hashes this file, so when the model files

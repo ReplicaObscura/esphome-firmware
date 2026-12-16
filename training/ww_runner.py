@@ -30,6 +30,13 @@ Environment (set in the RunPod template; secrets via RunPod Secrets):
   ACK_WAIT_MIN     minutes to wait for Home Assistant's confirmation, default 120
   HOLDOUT_EVERY    hold back 1 in N real takes for the gate, default 4 (0 = none)
   DRY_RUN          1 = never stop or terminate the pod (for tests)
+  B2_KEY_ID, B2_APP_KEY   read-only Backblaze key (RunPod secrets). When set, the
+                   runner downloads B2_BUCKET/B2_PREFIX into DATA_ROOT itself;
+                   without them it waits for a manual Cloud Sync copy.
+  B2_BUCKET        default wakeword-cache;  B2_PREFIX  default hey-melody/
+  GATE             0 = skip the held-back comparison
+  CURRENT_MODEL_URL  model the new one is compared with in the gate (default:
+                   devices/wake_words/hey_melody.tflite on esphome-firmware main)
   RUNPOD_POD_ID, RUNPOD_API_KEY   set by RunPod in every pod
 """
 
@@ -46,9 +53,13 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
+from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import subprocess
 
 TRAINER = os.environ.get("TRAINER_URL", "http://127.0.0.1:8789")
 WEBHOOK = os.environ.get("HA_WEBHOOK_URL", "")
@@ -62,6 +73,16 @@ HOLDOUT_EVERY = int(os.environ.get("HOLDOUT_EVERY", "4"))
 DRY_RUN = os.environ.get("DRY_RUN", "") == "1"
 POD_ID = os.environ.get("RUNPOD_POD_ID", "")
 API_KEY = os.environ.get("RUNPOD_API_KEY", "")
+B2_KEY_ID = os.environ.get("B2_KEY_ID", "")
+B2_APP_KEY = os.environ.get("B2_APP_KEY", "")
+B2_BUCKET = os.environ.get("B2_BUCKET", "wakeword-cache")
+B2_PREFIX = os.environ.get("B2_PREFIX", "hey-melody/")
+B2_API = os.environ.get("B2_API", "https://api.backblazeb2.com")
+CURRENT_MODEL_URL = os.environ.get(
+    "CURRENT_MODEL_URL",
+    "https://raw.githubusercontent.com/ReplicaObscura/esphome-firmware/main/devices/wake_words/hey_melody.tflite")
+GATE_VENV = Path(os.environ.get("GATE_VENV", "/data/gate-venv"))
+GATE = os.environ.get("GATE", "1") != "0"
 POLL_S = float(os.environ.get("POLL_S", "60"))
 WAIT_DATA_MIN = float(os.environ.get("WAIT_DATA_MIN", "120"))
 
@@ -235,6 +256,71 @@ def wait_for_data() -> None:
     raise RuntimeError(f"no training data in {DATA_ROOT}/takes/positive after {WAIT_DATA_MIN:.0f} min")
 
 
+def b2_download() -> int:
+    """Copy B2_BUCKET/B2_PREFIX* into DATA_ROOT with the pod's read-only key."""
+    basic = b64encode(f"{B2_KEY_ID}:{B2_APP_KEY}".encode()).decode()
+    code, body = request("GET", f"{B2_API}/b2api/v3/b2_authorize_account",
+                         headers={"Authorization": f"Basic {basic}"}, timeout=30)
+    if code != 200:
+        raise RuntimeError(f"B2 authorize failed ({code})")
+    auth = json.loads(body)
+    api_url = auth["apiInfo"]["storageApi"]["apiUrl"]
+    dl_url = auth["apiInfo"]["storageApi"]["downloadUrl"]
+    token = auth["authorizationToken"]
+    bucket_id = auth["apiInfo"]["storageApi"].get("bucketId")
+    hdr = {"Authorization": token, "Content-Type": "application/json"}
+    if not bucket_id:
+        code, body = request("POST", f"{api_url}/b2api/v3/b2_list_buckets",
+                             json.dumps({"accountId": auth["accountId"],
+                                         "bucketName": B2_BUCKET}).encode(), hdr, 30)
+        buckets = json.loads(body).get("buckets") or []
+        if code != 200 or not buckets:
+            raise RuntimeError(f"B2 bucket {B2_BUCKET} not visible to this key ({code})")
+        bucket_id = buckets[0]["bucketId"]
+    names, start = [], None
+    while True:
+        q = {"bucketId": bucket_id, "prefix": B2_PREFIX, "maxFileCount": 10000}
+        if start:
+            q["startFileName"] = start
+        code, body = request("POST", f"{api_url}/b2api/v3/b2_list_file_names",
+                             json.dumps(q).encode(), hdr, 60)
+        if code != 200:
+            raise RuntimeError(f"B2 list failed ({code}): {body[:200]!r}")
+        page = json.loads(body)
+        names += [(f["fileName"], f.get("contentLength", -1)) for f in page["files"]
+                  if f.get("action", "upload") == "upload"]
+        start = page.get("nextFileName")
+        if not start:
+            break
+
+    def fetch(item):
+        name, size = item
+        rel = name[len(B2_PREFIX):]
+        if not rel or rel.endswith("/") or ".." in rel.split("/"):
+            return 0
+        dst = DATA_ROOT / rel
+        if dst.exists() and dst.stat().st_size == size:
+            return 0
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        url = f"{dl_url}/file/{B2_BUCKET}/" + urllib.parse.quote(name)
+        for attempt in range(4):
+            code, data = request("GET", url, headers={"Authorization": token}, timeout=120)
+            if code == 200:
+                tmp = dst.with_suffix(dst.suffix + ".part")
+                tmp.write_bytes(data)
+                tmp.replace(dst)
+                return 1
+            time.sleep(2 ** attempt)
+        raise RuntimeError(f"B2 download failed for {name} ({code})")
+
+    report("downloading_data", files=len(names))
+    with ThreadPoolExecutor(32) as pool:
+        got = sum(pool.map(fetch, names))
+    if len(wavs(DATA_ROOT / "takes/positive")) < 10:
+        raise RuntimeError(f"B2 {B2_BUCKET}/{B2_PREFIX}takes/positive has fewer than 10 takes")
+    return got
+
+
 def restore_cache() -> int:
     cached = wavs(DATA_ROOT)
     if len(cached) < 1000 or len(wavs(SAMPLES_DIR)) >= 1000:
@@ -259,7 +345,7 @@ def held_out(p: Path) -> bool:
 def load_data() -> dict:
     pos = wavs(DATA_ROOT / "takes/positive")
     neg = wavs(DATA_ROOT / "takes/negative") + wavs(DATA_ROOT / "false-wakes")
-    hold = [p.name for p in pos + neg if held_out(p)]
+    hold = [str(p.relative_to(DATA_ROOT)) for p in pos + neg if held_out(p)]
     api("POST", "/api/start_session", {"phrase": PHRASE, "language": "en",
                                        "english_accent": "mixed", "tts_mode": "hybrid"})
     for p in pos:
@@ -344,17 +430,96 @@ def models() -> dict:
             "false_accepts_per_hour": ww.get("calibration_false_accepts_per_hour")}
 
 
+GATE_PY = r'''
+import json, sys, wave
+import numpy as np
+from pymicro_features import MicroFrontend
+from ai_edge_litert.interpreter import Interpreter
+
+def score(model, path):
+    it = Interpreter(model_path=model); it.allocate_tensors()
+    i = it.get_input_details()[0]; o = it.get_output_details()[0]
+    stride = i["shape"][1]; s, z = i["quantization"]; os_, oz = o["quantization"]
+    fe = MicroFrontend()
+    audio = b"\x00" * 32000 + wave.open(path).readframes(10**7) + b"\x00" * 16000
+    feats, probs, idx = [], [], 0
+    while idx + 320 <= len(audio):
+        r = fe.process_samples(audio[idx:idx + 320]); idx += r.samples_read * 2
+        if r.features:
+            feats.append(r.features)
+            if len(feats) == stride:
+                x = np.round(np.array(feats) / s + z).clip(-128, 127).astype(np.int8).reshape(i["shape"])
+                it.set_tensor(i["index"], x); it.invoke()
+                probs.append((it.get_tensor(o["index"]).astype(np.float32).flatten()[0] - oz) * os_)
+                feats = []
+    p = np.array(probs)
+    w = np.convolve(p, np.ones(5) / 5, "valid") if len(p) >= 5 else p
+    return float(w.max()) if len(w) else 0.0
+
+model, files = sys.argv[1], sys.argv[2:]
+print(json.dumps({f: round(score(model, f), 4) for f in files}))
+'''
+
+
+def gate(new_model: Path, holdout: list[str]) -> dict:
+    """Score held-back takes with the new and the current model (never fatal)."""
+    try:
+        files = [str(DATA_ROOT / h) for h in holdout]
+        if not files:
+            return {"error": "no held-back takes"}
+        py = GATE_VENV / "bin/python"
+        if not py.exists():
+            subprocess.run([sys.executable, "-m", "venv", str(GATE_VENV)], check=True)
+            subprocess.run([str(py), "-m", "pip", "install", "-q", "pymicro-features",
+                            "ai-edge-litert", "numpy"], check=True, timeout=900)
+        script = GATE_VENV / "gate_score.py"
+        script.write_text(GATE_PY)
+        cur = GATE_VENV / "current.tflite"
+        code, data = request("GET", CURRENT_MODEL_URL, timeout=60)
+        models_ = {"new": str(new_model)}
+        if code == 200:
+            cur.write_bytes(data)
+            models_["current"] = str(cur)
+        out = {}
+        for label, m in models_.items():
+            r = subprocess.run([str(py), "-I", str(script), m, *files], capture_output=True,
+                               text=True, timeout=1800, check=True)
+            scores = json.loads(r.stdout.strip().splitlines()[-1])
+            pos = [v for k, v in scores.items() if "/takes/positive/" in k]
+            neg = [v for k, v in scores.items() if "/takes/positive/" not in k]
+            out[label] = {f"{t}": {"hey_melody_woke": sum(v >= t for v in pos),
+                                   "near_miss_woke": sum(v >= t for v in neg)}
+                          for t in (0.95, 0.99)}
+            out[label]["scores"] = {Path(k).name: v for k, v in scores.items()}
+        pos_n = sum("/takes/positive/" in f for f in files)
+        out["held_back"] = {"hey_melody": pos_n, "near_miss": len(files) - pos_n}
+        return out
+    except Exception as e:  # noqa: BLE001
+        return {"error": str(e)[:300]}
+
+
 def main() -> None:
     start_ack_server()
     report("booted", trainer_url=proxy_url(8789), dry_run=DRY_RUN)
     try:
         wait_for_trainer()
-        wait_for_data()
+        if B2_KEY_ID and B2_APP_KEY:
+            b2_download()
+        else:
+            wait_for_data()
         restored = restore_cache()
         data = load_data()
         report("training_started", restored_cached_clips=restored, **data)
         train()
         result = models()
+        model_file = next((f for f in result["files"] if f.endswith(".tflite")), None)
+        if model_file and GATE:
+            new = GATE_VENV.parent / f"new_{RUN_ID}.tflite"
+            code, blob = request("GET", TRAINER + "/api/trained_wake_words/" + model_file, timeout=60)
+            if code == 200:
+                new.write_bytes(blob)
+                report("gating", held_back=len(data["holdout"]))
+                result["gate"] = gate(new, data["holdout"])
     except Exception as e:  # noqa: BLE001
         report("failed", message=str(e)[:500])
         finish(False, "failed")

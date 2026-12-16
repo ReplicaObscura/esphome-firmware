@@ -100,6 +100,47 @@ class FakeHA(BaseHTTPRequestHandler):
         pass
 
 
+class FakeB2(BaseHTTPRequestHandler):
+    files = {}
+
+    def _json(self, obj, code=200):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):  # noqa: N802
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        if self.path.startswith("/b2api/v3/b2_authorize_account"):
+            assert self.headers["Authorization"].startswith("Basic ")
+            return self._json({"accountId": "acc", "authorizationToken": "tok", "apiInfo": {
+                "storageApi": {"apiUrl": base, "downloadUrl": base, "bucketId": "bkt"}}})
+        if self.path.startswith("/file/wakeword-cache/"):
+            assert self.headers["Authorization"] == "tok"
+            name = self.path[len("/file/wakeword-cache/"):]
+            b = self.files[name]
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+            return None
+        return self._json({}, 404)
+
+    def do_POST(self):  # noqa: N802
+        q = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert q["bucketId"] == "bkt" and q["prefix"] == "hey-melody/"
+        names = sorted(self.files)
+        start = names.index(q["startFileName"]) if q.get("startFileName") else 0
+        page = names[start:start + 500]  # small pages to exercise paging
+        nxt = names[start + 500] if start + 500 < len(names) else None
+        return self._json({"files": [{"fileName": n, "contentLength": len(self.files[n]),
+                                      "action": "upload"} for n in page], "nextFileName": nxt})
+
+    def log_message(self, *a):
+        pass
+
+
 def serve(handler):
     srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -119,12 +160,12 @@ class RunnerTest(unittest.TestCase):
             for i in range(n):
                 (root / d / f"clip_{d.replace('/', '_')}_{i:04d}.wav").write_bytes(WAV)
 
-    def run_runner(self):
-        env = dict(os.environ, TRAINER_URL=f"http://127.0.0.1:{self.trainer.server_port}",
+    def run_runner(self, **extra):
+        env = dict(os.environ, GATE="0", TRAINER_URL=f"http://127.0.0.1:{self.trainer.server_port}",
                    HA_WEBHOOK_URL=f"http://127.0.0.1:{self.ha.server_port}/api/webhook/x",
                    DATA_ROOT=str(self.tmp / "b2"), SAMPLES_DIR=str(self.tmp / "samples"),
                    ACK_PORT="18790", POLL_S="0.05", ACK_WAIT_MIN="0.05", DRY_RUN="1",
-                   WAIT_DATA_MIN="1", RUNPOD_POD_ID="", RUNPOD_API_KEY="")
+                   WAIT_DATA_MIN="1", RUNPOD_POD_ID="", RUNPOD_API_KEY="", **extra)
         # wait_for_data sleeps 60 s between checks; patch it out for the test
         code = ("import time, runpy; time.sleep = (lambda s, _r=time.sleep: _r(min(s, 0.05)));"
                 f"runpy.run_path({str(HERE / 'ww_runner.py')!r}, run_name='__main__')")
@@ -150,6 +191,23 @@ class RunnerTest(unittest.TestCase):
         done = next(e for e in FakeHA.events if e["event"] == "done")
         self.assertIn("hey_melody.tflite", done["files"])
         self.assertTrue(done["files"]["hey_melody.tflite"]["sha256"])
+
+    def test_b2_download_replaces_cloud_sync(self):
+        FakeB2.files = {}
+        src = self.tmp / "b2"
+        for f in src.rglob("*.wav"):
+            FakeB2.files["hey-melody/" + str(f.relative_to(src))] = f.read_bytes()
+        self.tmp = Path(tempfile.mkdtemp())  # empty DATA_ROOT: everything must come from B2
+        b2 = serve(FakeB2)
+        p, events = self.run_runner(B2_KEY_ID="kid", B2_APP_KEY="key",
+                                    B2_API=f"http://127.0.0.1:{b2.server_port}")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("downloading_data", events)
+        self.assertNotIn("waiting_for_data", events)
+        self.assertEqual(len(list((self.tmp / "b2").rglob("*.wav"))), len(FakeB2.files))
+        started = next(e for e in FakeHA.events if e["event"] == "training_started")
+        self.assertEqual(started["restored_cached_clips"], 1200)
+        self.assertEqual(FakeHA.events[-1]["action"], "terminate")
 
     def test_no_ack_stops_instead_of_terminating(self):
         FakeHA.no_ack = True

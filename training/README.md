@@ -28,6 +28,10 @@ new model against the current one. `HOLDOUT_EVERY` changes that.
   - `REC_PORT=8789`
   - `HA_WEBHOOK_URL={{ RUNPOD_SECRET_ha_wakeword_webhook }}` (a RunPod secret holding
     `https://<Nabu Casa URL>/api/webhook/<wake_word_training_webhook_id>`)
+  - `B2_KEY_ID={{ RUNPOD_SECRET_b2_wakeword_key_id }}` and
+    `B2_APP_KEY={{ RUNPOD_SECRET_b2_wakeword_app_key }}`: a B2 application key limited to
+    bucket `wakeword-cache`, read-only (listFiles + readFiles). With these the runner
+    downloads the data itself; without them it waits for a manual Cloud Sync copy.
 - Container start command (keeps the image's own start script):
 
   ```
@@ -40,13 +44,18 @@ uses them to stop or terminate its own pod.
 ## A run
 
 1. Deploy the template (add the 300 GB volume disk on the deploy page if it shows "no volume").
-2. HA pushes "Wake word pod is up", then "needs its data".
-3. Pod > Cloud Sync > Copy from Backblaze B2: `wakeword-cache/hey-melody` into `/data/b2/hey-melody`.
-4. Training starts on its own once the copy settles. Progress shows in `sensor.wake_word_training`.
+2. HA pushes "Wake word pod is up". With the B2 secrets the runner downloads the data
+   itself (about 50,000 files, a few minutes). Without them HA pushes "needs its data":
+   Pod > Cloud Sync > Copy from Backblaze B2: `wakeword-cache/hey-melody` into `/data/b2/hey-melody`.
+3. (gone: the B2 download replaces the manual copy)
+4. Training starts on its own once the data is there. Progress shows in `sensor.wake_word_training`.
 5. On "done", HA saves the files to `/config/wake_word/runs/<run_id>/`, queues a commit,
    confirms to the pod, and the pod terminates. Without a confirmation within 2 hours
    the pod stops instead (keeps its disk; terminate it by hand after saving the files).
-6. Gate the model on the held-back takes, then ship it (`devices/wake_words/`, phone app).
+6. The runner scores the held-back takes with the new model and the current one
+   (`devices/wake_words/hey_melody.tflite` on main) and sends the counts with "done":
+   how many "Hey Melody" takes and near-misses wake each model at 0.95 and 0.99.
+   Ship it only if the new model wakes on as many "Hey Melody" takes and fewer near-misses.
 
 Failures (bad data, trainer exit code, the 8-hour cap) push to Maintenance and stop the pod.
 

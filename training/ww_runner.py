@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Unattended wake word training run on a RunPod pod.
+
+Runs next to the microWakeWord trainer (ghcr.io/tatertotterson/microwakeword,
+"Wake Word Studio", API on 127.0.0.1:8789) and drives it through its HTTP API:
+
+ 1. waits for the training data that RunPod Cloud Sync copies from Backblaze B2
+    into DATA_ROOT (default /data/b2/hey-melody):
+        *.wav at the top          cached synthetic "Hey Melody" clips (optional)
+        takes/positive/*.wav      real "Hey Melody" takes (any speaker)
+        takes/negative/*.wav      near-miss takes ("Melody", "Hey Mel", ...)
+        false-wakes/*.wav         clips the phone marked "Not for you"
+ 2. restores the cached synthetic clips so the trainer can skip generating them,
+ 3. starts a session, uploads positives and negatives (holding back about a
+    quarter of the real takes for the gate), starts microWakeWord training,
+ 4. reports progress to a Home Assistant webhook (HA_WEBHOOK_URL),
+ 5. when training ends, tells Home Assistant where the model files are and
+    waits for Home Assistant to confirm it saved them (POST /ack on ACK_PORT),
+ 6. then terminates the pod. Without a confirmation it stops the pod instead
+    (stopped pods keep their disk, so nothing is lost).
+
+Standard library only: the image's system python runs it.
+
+Environment (set in the RunPod template; secrets via RunPod Secrets):
+  HA_WEBHOOK_URL   full https URL of the Home Assistant webhook (secret)
+  WAKE_PHRASE      default "Hey Melody"
+  DATA_ROOT        default /data/b2/hey-melody
+  ACK_PORT         default 8790 (expose it as an HTTP port in the template)
+  MAX_HOURS        hard cap for the whole run, default 8
+  ACK_WAIT_MIN     minutes to wait for Home Assistant's confirmation, default 120
+  HOLDOUT_EVERY    hold back 1 in N real takes for the gate, default 4 (0 = none)
+  DRY_RUN          1 = never stop or terminate the pod (for tests)
+  RUNPOD_POD_ID, RUNPOD_API_KEY   set by RunPod in every pod
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.server
+import json
+import os
+import re
+import secrets
+import shutil
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+TRAINER = os.environ.get("TRAINER_URL", "http://127.0.0.1:8789")
+WEBHOOK = os.environ.get("HA_WEBHOOK_URL", "")
+PHRASE = os.environ.get("WAKE_PHRASE", "Hey Melody")
+DATA_ROOT = Path(os.environ.get("DATA_ROOT", "/data/b2/hey-melody"))
+SAMPLES_DIR = Path(os.environ.get("SAMPLES_DIR", "/data/work/wake_word_samples"))
+ACK_PORT = int(os.environ.get("ACK_PORT", "8790"))
+MAX_HOURS = float(os.environ.get("MAX_HOURS", "8"))
+ACK_WAIT_MIN = float(os.environ.get("ACK_WAIT_MIN", "120"))
+HOLDOUT_EVERY = int(os.environ.get("HOLDOUT_EVERY", "4"))
+DRY_RUN = os.environ.get("DRY_RUN", "") == "1"
+POD_ID = os.environ.get("RUNPOD_POD_ID", "")
+API_KEY = os.environ.get("RUNPOD_API_KEY", "")
+POLL_S = float(os.environ.get("POLL_S", "60"))
+WAIT_DATA_MIN = float(os.environ.get("WAIT_DATA_MIN", "120"))
+
+RUN_ID = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+STARTED = time.monotonic()
+ACK_TOKEN = secrets.token_urlsafe(24)
+ACKED = threading.Event()
+
+
+def log(msg: str) -> None:
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+def proxy_url(port: int) -> str:
+    return f"https://{POD_ID}-{port}.proxy.runpod.net" if POD_ID else f"http://127.0.0.1:{port}"
+
+
+# ---------------------------------------------------------------- HTTP helpers
+def request(method: str, url: str, body: bytes | None = None, headers: dict | None = None,
+         timeout: float = 60) -> tuple[int, bytes]:
+    req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def api(method: str, path: str, payload: dict | None = None, timeout: float = 60) -> dict:
+    body = json.dumps(payload).encode() if payload is not None else None
+    hdr = {"Content-Type": "application/json"} if body is not None else {}
+    code, data = request(method, TRAINER + path, body, hdr, timeout)
+    try:
+        out = json.loads(data or b"{}")
+    except ValueError:
+        out = {"raw": data[:300].decode("utf-8", "replace")}
+    if code >= 400:
+        raise RuntimeError(f"{method} {path} -> {code}: {str(out)[:300]}")
+    return out
+
+
+def upload(path: str, fields: dict, file: Path) -> dict:
+    boundary = uuid.uuid4().hex
+    parts = []
+    for k, v in fields.items():
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+    parts.append(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{file.name}"\r\n'
+        f"Content-Type: audio/wav\r\n\r\n".encode() + file.read_bytes() + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    code, data = request("POST", TRAINER + path, b"".join(parts),
+                      {"Content-Type": f"multipart/form-data; boundary={boundary}"}, 120)
+    if code >= 400:
+        raise RuntimeError(f"upload {file.name} -> {code}: {data[:200]!r}")
+    return json.loads(data or b"{}")
+
+
+def report(event: str, **data) -> None:
+    """Tell Home Assistant. Never fatal: a run keeps going if HA is unreachable."""
+    payload = {"event": event, "run_id": RUN_ID, "pod_id": POD_ID, "phrase": PHRASE,
+               "elapsed_min": round((time.monotonic() - STARTED) / 60), **data}
+    log(f"report {event}: {json.dumps(data)[:200]}")
+    if not WEBHOOK:
+        return
+    for attempt in range(3):
+        try:
+            code, _ = request("POST", WEBHOOK, json.dumps(payload).encode(),
+                           {"Content-Type": "application/json"}, 20)
+            if code < 400:
+                return
+        except Exception as e:  # noqa: BLE001
+            log(f"webhook failed: {e}")
+        time.sleep(5 * (attempt + 1))
+
+
+# ------------------------------------------------------------- pod lifecycle
+def pod_action(action: str) -> bool:
+    """action = 'stop' or 'terminate'. Uses the pod's own scoped key."""
+    if DRY_RUN or not (POD_ID and API_KEY):
+        log(f"(dry run / no pod) would {action} pod {POD_ID}")
+        return True
+    auth = {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"}
+    attempts = {
+        "stop": [("POST", f"https://api.runpod.io/v2/pods/{POD_ID}/action", b'{"action":"stop"}'),
+                 ("POST", f"https://rest.runpod.io/v1/pods/{POD_ID}/stop", None)],
+        "terminate": [("DELETE", f"https://api.runpod.io/v2/pods/{POD_ID}", None),
+                      ("DELETE", f"https://rest.runpod.io/v1/pods/{POD_ID}", None)],
+    }[action]
+    for method, url, body in attempts:
+        try:
+            code, data = request(method, url, body, auth, 30)
+            log(f"{action} via {url}: {code} {data[:120]!r}")
+            if code < 300:
+                return True
+        except Exception as e:  # noqa: BLE001
+            log(f"{action} via {url} failed: {e}")
+    return False
+
+
+def finish(ok_to_terminate: bool, why: str) -> None:
+    """Terminate after a confirmed save; otherwise stop (keeps the disk)."""
+    action = "terminate" if ok_to_terminate else "stop"
+    report("shutting_down", action=action, reason=why)
+    if not pod_action(action):
+        report("shutdown_failed", action=action,
+               message="The pod could not stop itself. Stop it in the RunPod console.")
+    sys.exit(0)
+
+
+class AckHandler(http.server.BaseHTTPRequestHandler):
+    def _send(self, code: int, obj: dict) -> None:
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):  # noqa: N802
+        self._send(200, {"ok": True, "run_id": RUN_ID, "acked": ACKED.is_set()})
+
+    def do_POST(self):  # noqa: N802
+        if self.path.split("?")[0] == "/ack" and secrets.compare_digest(
+                self.headers.get("X-Ack-Token", ""), ACK_TOKEN):
+            ACKED.set()
+            self._send(200, {"ok": True})
+        else:
+            self._send(403, {"ok": False})
+
+    def log_message(self, *a):  # keep the token out of logs
+        pass
+
+
+def start_ack_server() -> None:
+    srv = http.server.ThreadingHTTPServer(("0.0.0.0", ACK_PORT), AckHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+
+# ------------------------------------------------------------------ the run
+def wavs(d: Path) -> list[Path]:
+    return sorted(p for p in d.glob("*.wav") if p.is_file()) if d.is_dir() else []
+
+
+def wait_for_trainer() -> None:
+    deadline = time.monotonic() + 3600
+    while time.monotonic() < deadline:
+        try:
+            api("GET", "/api/samples", timeout=10)
+            return
+        except Exception:  # noqa: BLE001
+            time.sleep(15)
+    raise RuntimeError("trainer API never came up")
+
+
+def wait_for_data() -> None:
+    """Cloud Sync writes files over a while; wait until the folder stops growing."""
+    report("waiting_for_data", folder=str(DATA_ROOT),
+           message=f"Waiting for RunPod Cloud Sync to copy the B2 folder into {DATA_ROOT}.")
+    deadline = time.monotonic() + WAIT_DATA_MIN * 60
+    last, stable = -1, 0
+    while time.monotonic() < deadline:
+        n = sum(1 for _ in DATA_ROOT.rglob("*")) if DATA_ROOT.is_dir() else 0
+        if len(wavs(DATA_ROOT / "takes/positive")) >= 10 and n == last:
+            stable += 1
+            if stable >= 3:
+                return
+        else:
+            stable = 0
+        last = n
+        time.sleep(60)
+    raise RuntimeError(f"no training data in {DATA_ROOT}/takes/positive after {WAIT_DATA_MIN:.0f} min")
+
+
+def restore_cache() -> int:
+    cached = wavs(DATA_ROOT)
+    if len(cached) < 1000 or len(wavs(SAMPLES_DIR)) >= 1000:
+        return 0
+    SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
+    for p in cached:
+        dst = SAMPLES_DIR / p.name
+        if not dst.exists():
+            try:
+                os.link(p, dst)
+            except OSError:
+                shutil.copy2(p, dst)
+    return len(cached)
+
+
+def held_out(p: Path) -> bool:
+    if HOLDOUT_EVERY <= 0:
+        return False
+    return int(hashlib.sha1(p.name.encode()).hexdigest(), 16) % HOLDOUT_EVERY == 0
+
+
+def load_data() -> dict:
+    pos = wavs(DATA_ROOT / "takes/positive")
+    neg = wavs(DATA_ROOT / "takes/negative") + wavs(DATA_ROOT / "false-wakes")
+    hold = [p.name for p in pos + neg if held_out(p)]
+    api("POST", "/api/start_session", {"phrase": PHRASE, "language": "en",
+                                       "english_accent": "mixed", "tts_mode": "hybrid"})
+    for p in pos:
+        if not held_out(p):
+            upload("/api/upload_personal_sample", {}, p)
+    for p in neg:
+        if held_out(p):
+            continue
+        r = upload("/api/upload_captured_audio",
+                   {"source_device": "ww_runner", "wake_word": PHRASE,
+                    "event_type": "false_wake", "notes": p.parent.name}, p)
+        saved = r.get("saved_as") or (r.get("sample") or {}).get("saved_as")
+        if not saved:
+            raise RuntimeError(f"no saved_as for {p.name}: {str(r)[:200]}")
+        api("POST", f"/api/captured_audio/{saved}/mark_negative")
+    return {"positives": len(pos) - sum(held_out(p) for p in pos),
+            "negatives": len(neg) - sum(held_out(p) for p in neg),
+            "holdout": hold}
+
+
+STEP_RE = re.compile(r"Step (\d+)")
+
+
+def phase_of(lines: list[str]) -> tuple[str, int | None]:
+    step = None
+    for line in reversed(lines):
+        m = STEP_RE.search(line)
+        if m:
+            step = int(m.group(1))
+            break
+    text = "\n".join(lines[-60:])
+    if "Training completed" in text or "Training Summary" in text:
+        return "finishing", step
+    if step is not None:
+        return "training", step
+    if "Augment" in text:
+        return "augmenting", None
+    if "Generat" in text or "TTS" in text or "qwen" in text.lower():
+        return "generating", None
+    if "ownload" in text:
+        return "datasets", None
+    return "preparing", None
+
+
+def train() -> dict:
+    api("POST", "/api/train", {"allow_no_personal": False, "train_microwakeword": True,
+                               "train_openwakeword": False, "train_nanowakeword_cnn": False,
+                               "train_nanowakeword_gru": False})
+    last_phase, last_report = None, 0.0
+    while True:
+        if time.monotonic() - STARTED > MAX_HOURS * 3600:
+            raise TimeoutError(f"run passed the {MAX_HOURS:g} h cap")
+        st = api("GET", "/api/train_status", timeout=30).get("training", {})
+        lines = st.get("log_lines") or []
+        if not st.get("running") and st.get("exit_code") is not None:
+            if st["exit_code"] != 0:
+                raise RuntimeError(f"trainer exit code {st['exit_code']}: "
+                                   + " | ".join(lines[-3:])[:400])
+            return st
+        phase, step = phase_of(lines)
+        if phase != last_phase or time.monotonic() - last_report > 15 * 60:
+            report("progress", phase=phase, step=step, total_steps=40000,
+                   last_line=(lines[-1] if lines else "")[:200])
+            last_phase, last_report = phase, time.monotonic()
+        time.sleep(POLL_S)
+
+
+def models() -> dict:
+    cat = api("GET", "/api/trained_wake_words/catalog")
+    ww = next((w for w in cat.get("wake_words", []) if w.get("model_file")), None)
+    if not ww:
+        raise RuntimeError("training finished but the catalog lists no model")
+    base = proxy_url(8789) + "/api/trained_wake_words/"
+    files = [ww["model_file"], ww.get("json_file") or "", f'{ww["key"]}.esphome.json']
+    out = {}
+    for f in filter(None, files):
+        code, data = request("GET", TRAINER + "/api/trained_wake_words/" + f, timeout=60)
+        if code == 200:
+            out[f] = {"url": base + f, "sha256": hashlib.sha256(data).hexdigest(),
+                      "bytes": len(data)}
+    return {"files": out, "calibration_recall": ww.get("calibration_recall"),
+            "false_accepts_per_hour": ww.get("calibration_false_accepts_per_hour")}
+
+
+def main() -> None:
+    start_ack_server()
+    report("booted", trainer_url=proxy_url(8789), dry_run=DRY_RUN)
+    try:
+        wait_for_trainer()
+        wait_for_data()
+        restored = restore_cache()
+        data = load_data()
+        report("training_started", restored_cached_clips=restored, **data)
+        train()
+        result = models()
+    except Exception as e:  # noqa: BLE001
+        report("failed", message=str(e)[:500])
+        finish(False, "failed")
+        return
+    report("done", ack_url=proxy_url(ACK_PORT) + "/ack", ack_token=ACK_TOKEN, **result)
+    if ACKED.wait(ACK_WAIT_MIN * 60):
+        finish(True, "model saved by Home Assistant")
+    else:
+        finish(False, f"no confirmation from Home Assistant within {ACK_WAIT_MIN:g} min")
+
+
+if __name__ == "__main__":
+    main()

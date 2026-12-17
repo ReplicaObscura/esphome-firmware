@@ -29,6 +29,14 @@ new model against the current one. `HOLDOUT_EVERY` changes that.
 Before training, the runner fetches CHiME-Home itself (resuming and retrying, checked with `gzip -t`) into
 `/data/training_datasets/downloads/chime_home.tar.gz`. The trainer's own `setup_chime` then finds it and skips its
 single-shot curl from archive.org, which failed runs 2 and 3. `PREFETCH=0` turns this off.
+
+**Noise-set mirror in B2.** With `B2_DS_KEY_ID` / `B2_DS_APP_KEY` set (a B2 key limited to bucket `wakeword-cache`,
+prefix `datasets/`, read and write; template env `{{ RUNPOD_SECRET_b2_ds_key_id }}` / `{{ RUNPOD_SECRET_b2_ds_app_key }}`),
+the runner pulls `datasets/` into `/data/training_datasets` before training, so the trainer's setup scripts find the
+converted `*_16k` folders and their `downloads/*_filecount` files and skip AudioSet/FMA/CHiME entirely. Once the trainer
+is past its dataset step, it uploads whatever the mirror is missing in the background and waits for that (up to
+`DS_UPLOAD_WAIT_MIN`, 90) before reporting done; the result is in the done report as `dataset_mirror`. Raw archives and
+unconverted folders are never mirrored. Without the key, nothing changes.
   - `REC_PORT=8789`
   - `HA_WEBHOOK_URL={{ RUNPOD_SECRET_ha_wakeword_webhook }}` (a RunPod secret holding
     `https://<Nabu Casa URL>/api/webhook/<wake_word_training_webhook_id>`)

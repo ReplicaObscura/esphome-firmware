@@ -92,6 +92,13 @@ DATASETS_DIR = Path(os.environ.get("DATASETS_DIR", "/data/training_datasets"))
 CHIME_URL = os.environ.get("CHIME_URL", "https://archive.org/download/chime-home/chime_home.tar.gz")
 PREFETCH = os.environ.get("PREFETCH", "1") != "0"
 PREFETCH_TRIES = int(os.environ.get("PREFETCH_TRIES", "8"))
+# B2 mirror of the trainer's converted noise sets (*_16k folders + their filecount files), so a run
+# skips the AudioSet/FMA/CHiME download and conversion. Needs a key that can list/read/write DS_PREFIX.
+DS_KEY_ID = os.environ.get("B2_DS_KEY_ID", "")
+DS_APP_KEY = os.environ.get("B2_DS_APP_KEY", "")
+DS_PREFIX = os.environ.get("B2_DS_PREFIX", "datasets/")
+DS_UPLOAD_WAIT_MIN = float(os.environ.get("DS_UPLOAD_WAIT_MIN", "90"))
+ARCHIVE_SUFFIXES = (".tar", ".tar.gz", ".tgz", ".zip", ".part")
 
 RUN_ID = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
 STARTED = time.monotonic()
@@ -328,33 +335,36 @@ def wait_for_data() -> None:
     raise RuntimeError(f"no training data in {DATA_ROOT}/takes/positive after {WAIT_DATA_MIN:.0f} min")
 
 
-def b2_download() -> int:
-    """Copy B2_BUCKET/B2_PREFIX* into DATA_ROOT with the pod's read-only key."""
-    basic = b64encode(f"{B2_KEY_ID}:{B2_APP_KEY}".encode()).decode()
+def b2_session(key_id: str, app_key: str) -> dict:
+    basic = b64encode(f"{key_id}:{app_key}".encode()).decode()
     code, body = request("GET", f"{B2_API}/b2api/v3/b2_authorize_account",
                          headers={"Authorization": f"Basic {basic}"}, timeout=30)
     if code != 200:
         raise RuntimeError(f"B2 authorize failed ({code})")
     auth = json.loads(body)
-    api_url = auth["apiInfo"]["storageApi"]["apiUrl"]
-    dl_url = auth["apiInfo"]["storageApi"]["downloadUrl"]
-    token = auth["authorizationToken"]
-    bucket_id = auth["apiInfo"]["storageApi"].get("bucketId")
-    hdr = {"Authorization": token, "Content-Type": "application/json"}
-    if not bucket_id:
-        code, body = request("POST", f"{api_url}/b2api/v3/b2_list_buckets",
-                             json.dumps({"accountId": auth["accountId"],
-                                         "bucketName": B2_BUCKET}).encode(), hdr, 30)
+    sess = {"api_url": auth["apiInfo"]["storageApi"]["apiUrl"],
+            "dl_url": auth["apiInfo"]["storageApi"]["downloadUrl"],
+            "token": auth["authorizationToken"],
+            "bucket_id": auth["apiInfo"]["storageApi"].get("bucketId")}
+    if not sess["bucket_id"]:
+        code, body = request("POST", f"{sess['api_url']}/b2api/v3/b2_list_buckets",
+                             json.dumps({"accountId": auth["accountId"], "bucketName": B2_BUCKET}).encode(),
+                             {"Authorization": sess["token"], "Content-Type": "application/json"}, 30)
         buckets = json.loads(body).get("buckets") or []
         if code != 200 or not buckets:
             raise RuntimeError(f"B2 bucket {B2_BUCKET} not visible to this key ({code})")
-        bucket_id = buckets[0]["bucketId"]
+        sess["bucket_id"] = buckets[0]["bucketId"]
+    return sess
+
+
+def b2_list(sess: dict, prefix: str) -> list[tuple[str, int]]:
+    hdr = {"Authorization": sess["token"], "Content-Type": "application/json"}
     names, start = [], None
     while True:
-        q = {"bucketId": bucket_id, "prefix": B2_PREFIX, "maxFileCount": 10000}
+        q = {"bucketId": sess["bucket_id"], "prefix": prefix, "maxFileCount": 10000}
         if start:
             q["startFileName"] = start
-        code, body = request("POST", f"{api_url}/b2api/v3/b2_list_file_names",
+        code, body = request("POST", f"{sess['api_url']}/b2api/v3/b2_list_file_names",
                              json.dumps(q).encode(), hdr, 60)
         if code != 200:
             raise RuntimeError(f"B2 list failed ({code}): {body[:200]!r}")
@@ -363,14 +373,18 @@ def b2_download() -> int:
                   if f.get("action", "upload") == "upload"]
         start = page.get("nextFileName")
         if not start:
-            break
+            return names
+
+
+def b2_fetch_all(sess: dict, names: list[tuple[str, int]], prefix: str, dest: Path) -> int:
+    token, dl_url = sess["token"], sess["dl_url"]
 
     def fetch(item):
         name, size = item
-        rel = name[len(B2_PREFIX):]
+        rel = name[len(prefix):]
         if not rel or rel.endswith("/") or ".." in rel.split("/"):
             return 0
-        dst = DATA_ROOT / rel
+        dst = dest / rel
         if dst.exists() and dst.stat().st_size == size:
             return 0
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -385,12 +399,109 @@ def b2_download() -> int:
             time.sleep(2 ** attempt)
         raise RuntimeError(f"B2 download failed for {name} ({code})")
 
-    report("downloading_data", files=len(names))
     with ThreadPoolExecutor(32) as pool:
-        got = sum(pool.map(fetch, names))
+        return sum(pool.map(fetch, names))
+
+
+def b2_download() -> int:
+    """Copy B2_BUCKET/B2_PREFIX* into DATA_ROOT with the pod's read-only key."""
+    sess = b2_session(B2_KEY_ID, B2_APP_KEY)
+    names = b2_list(sess, B2_PREFIX)
+    report("downloading_data", files=len(names))
+    got = b2_fetch_all(sess, names, B2_PREFIX, DATA_ROOT)
     if len(wavs(DATA_ROOT / "takes/positive")) < 10:
         raise RuntimeError(f"B2 {B2_BUCKET}/{B2_PREFIX}takes/positive has fewer than 10 takes")
     return got
+
+
+def mirror_files() -> dict[str, Path]:
+    """What the mirror holds: every file in the trainer's *_16k folders plus the small files in
+    downloads/ (the filecounts its setup scripts compare against). Never the raw archives."""
+    out = {}
+    if not DATASETS_DIR.is_dir():
+        return out
+    for d in sorted(DATASETS_DIR.glob("*_16k")):
+        for f in d.rglob("*"):
+            if f.is_file():
+                out[str(f.relative_to(DATASETS_DIR))] = f
+    for f in (DATASETS_DIR / "downloads").glob("*"):
+        if f.is_file() and not f.name.endswith(ARCHIVE_SUFFIXES) and f.stat().st_size < 1 << 20:
+            out[str(f.relative_to(DATASETS_DIR))] = f
+    return out
+
+
+def mirror_pull() -> int:
+    """Before training: fill DATASETS_DIR from the B2 mirror, so the trainer skips its downloads."""
+    if not (DS_KEY_ID and DS_APP_KEY):
+        return 0
+    sess = b2_session(DS_KEY_ID, DS_APP_KEY)
+    names = b2_list(sess, DS_PREFIX)
+    if not names:
+        return 0
+    report("progress", phase="datasets", last_line=f"Pulling {len(names)} noise-set files from the B2 mirror")
+    return b2_fetch_all(sess, names, DS_PREFIX, DATASETS_DIR)
+
+
+def b2_upload_url(sess: dict) -> tuple[str, str]:
+    code, body = request("POST", f"{sess['api_url']}/b2api/v3/b2_get_upload_url",
+                         json.dumps({"bucketId": sess["bucket_id"]}).encode(),
+                         {"Authorization": sess["token"], "Content-Type": "application/json"}, 30)
+    if code != 200:
+        raise RuntimeError(f"B2 get_upload_url failed ({code}): {body[:200]!r}")
+    u = json.loads(body)
+    return u["uploadUrl"], u["authorizationToken"]
+
+
+def mirror_push() -> str:
+    """After the trainer has its noise sets: upload what the B2 mirror is missing."""
+    sess = b2_session(DS_KEY_ID, DS_APP_KEY)
+    have = dict(b2_list(sess, DS_PREFIX))
+    todo = [(rel, f) for rel, f in mirror_files().items() if have.get(DS_PREFIX + rel) != f.stat().st_size]
+    if not todo:
+        return "mirror complete"
+    slot = threading.local()
+
+    def push(item):
+        rel, f = item
+        data = f.read_bytes()
+        for attempt in range(5):
+            if not getattr(slot, "url", None):
+                slot.url, slot.tok = b2_upload_url(sess)
+            code, body = request("POST", slot.url, data, {
+                "Authorization": slot.tok, "X-Bz-File-Name": urllib.parse.quote(DS_PREFIX + rel),
+                "Content-Type": "b2/x-auto", "X-Bz-Content-Sha1": hashlib.sha1(data).hexdigest()}, 300)
+            if code == 200:
+                return len(data)
+            slot.url = None  # B2 says: on any failure, get a fresh upload URL
+            time.sleep(2 ** attempt)
+        raise RuntimeError(f"B2 upload failed for {rel} ({code}): {body[:200]!r}")
+
+    with ThreadPoolExecutor(16) as pool:
+        sent = sum(pool.map(push, todo))
+    return f"uploaded {len(todo)} files ({sent >> 20} MB)"
+
+
+class MirrorUpload(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.result = "not run"
+
+    def run(self):
+        try:
+            self.result = mirror_push()
+        except Exception as e:  # noqa: BLE001  never fatal: the model matters more than the mirror
+            self.result = f"failed: {e}"[:300]
+        log(f"dataset mirror: {self.result}")
+
+
+UPLOADER: MirrorUpload | None = None
+
+
+def mirror_wait() -> str | None:
+    if UPLOADER is None:
+        return None
+    UPLOADER.join(DS_UPLOAD_WAIT_MIN * 60)
+    return UPLOADER.result if not UPLOADER.is_alive() else "still uploading when the run ended"
 
 
 def restore_cache() -> int:
@@ -464,6 +575,7 @@ def phase_of(lines: list[str]) -> tuple[str, int | None]:
 
 
 def train() -> dict:
+    global UPLOADER
     api("POST", "/api/train", {"allow_no_personal": False, "train_microwakeword": True,
                                "train_openwakeword": False, "train_nanowakeword_cnn": False,
                                "train_nanowakeword_gru": False})
@@ -479,6 +591,10 @@ def train() -> dict:
                                    + " | ".join(lines[-3:])[:400])
             return st
         phase, step = phase_of(lines)
+        if (UPLOADER is None and DS_KEY_ID and DS_APP_KEY
+                and phase in ("generating", "augmenting", "training", "finishing")):
+            UPLOADER = MirrorUpload()
+            UPLOADER.start()
         if phase != last_phase or time.monotonic() - last_report > 15 * 60:
             report("progress", phase=phase, step=step, total_steps=40000,
                    last_line=(lines[-1] if lines else "")[:200])
@@ -582,6 +698,10 @@ def main() -> None:
             wait_for_data()
         restored = restore_cache()
         data = load_data()
+        try:
+            log(f"dataset mirror: pulled {mirror_pull()} files")
+        except Exception as e:  # noqa: BLE001  fall back to the trainer's own downloads
+            log(f"dataset mirror pull failed: {e}")
         if PREFETCH:
             report("progress", phase="datasets", last_line="Fetching CHiME-Home (resumable, with retries)")
             log(f"CHiME-Home: {prefetch_chime()}")
@@ -597,9 +717,13 @@ def main() -> None:
                 report("gating", held_back=len(data["holdout"]))
                 result["gate"] = gate(new, data["holdout"])
     except Exception as e:  # noqa: BLE001
+        mirror_wait()
         report("failed", message=str(e)[:500])
         finish(False, "failed")
         return
+    mirror = mirror_wait()
+    if mirror:
+        result["dataset_mirror"] = mirror
     report("done", ack_url=proxy_url(ACK_PORT) + "/ack", ack_token=ACK_TOKEN, **result)
     if ACKED.wait(ACK_WAIT_MIN * 60):
         finish(True, "model saved by Home Assistant")

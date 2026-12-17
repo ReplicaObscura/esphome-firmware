@@ -103,7 +103,9 @@ def proxy_url(port: int) -> str:
 # ---------------------------------------------------------------- HTTP helpers
 def request(method: str, url: str, body: bytes | None = None, headers: dict | None = None,
          timeout: float = 60) -> tuple[int, bytes]:
-    req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    # A plain User-Agent: some edge proxies refuse urllib's default one.
+    req = urllib.request.Request(url, data=body, method=method,
+                                 headers={"User-Agent": "melody-ww-runner/1", **(headers or {})})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read()
@@ -153,6 +155,7 @@ def report(event: str, **data) -> None:
                            {"Content-Type": "application/json"}, 20)
             if code < 400:
                 return
+            log(f"webhook answered HTTP {code}")
         except Exception as e:  # noqa: BLE001
             log(f"webhook failed: {e}")
         time.sleep(5 * (attempt + 1))
@@ -357,7 +360,8 @@ def load_data() -> dict:
         r = upload("/api/upload_captured_audio",
                    {"source_device": "ww_runner", "wake_word": PHRASE,
                     "event_type": "false_wake", "notes": p.parent.name}, p)
-        saved = r.get("saved_as") or (r.get("sample") or {}).get("saved_as")
+        # v39 answers {"ok": true, "item": {"saved_as": ...}}; older builds put it at the top or under "sample".
+        saved = next((d.get("saved_as") for d in (r, r.get("item") or {}, r.get("sample") or {}) if d.get("saved_as")), None)
         if not saved:
             raise RuntimeError(f"no saved_as for {p.name}: {str(r)[:200]}")
         api("POST", f"/api/captured_audio/{saved}/mark_negative")

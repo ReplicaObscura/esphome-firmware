@@ -25,6 +25,10 @@ new model against the current one. `HOLDOUT_EVERY` changes that.
 - HTTP ports: `8789` (trainer UI) and `8790` (runner confirmation endpoint).
 - Environment:
   - `TAR_OPTIONS=--no-same-owner` (RunPod blocks tar's chown)
+
+Before training, the runner fetches CHiME-Home itself (resuming and retrying, checked with `gzip -t`) into
+`/data/training_datasets/downloads/chime_home.tar.gz`. The trainer's own `setup_chime` then finds it and skips its
+single-shot curl from archive.org, which failed runs 2 and 3. `PREFETCH=0` turns this off.
   - `REC_PORT=8789`
   - `HA_WEBHOOK_URL={{ RUNPOD_SECRET_ha_wakeword_webhook }}` (a RunPod secret holding
     `https://<Nabu Casa URL>/api/webhook/<wake_word_training_webhook_id>`)

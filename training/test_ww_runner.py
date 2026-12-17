@@ -165,7 +165,7 @@ class RunnerTest(unittest.TestCase):
                    HA_WEBHOOK_URL=f"http://127.0.0.1:{self.ha.server_port}/api/webhook/x",
                    DATA_ROOT=str(self.tmp / "b2"), SAMPLES_DIR=str(self.tmp / "samples"),
                    ACK_PORT="18790", POLL_S="0.05", ACK_WAIT_MIN="0.05", DRY_RUN="1",
-                   WAIT_DATA_MIN="1", RUNPOD_POD_ID="", RUNPOD_API_KEY="", **extra)
+                   WAIT_DATA_MIN="1", PREFETCH="0", RUNPOD_POD_ID="", RUNPOD_API_KEY="", **extra)
         # wait_for_data sleeps 60 s between checks; patch it out for the test
         code = ("import time, runpy; time.sleep = (lambda s, _r=time.sleep: _r(min(s, 0.05)));"
                 f"runpy.run_path({str(HERE / 'ww_runner.py')!r}, run_name='__main__')")
@@ -220,6 +220,58 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("failed", events)
         self.assertNotIn("done", events)
         self.assertEqual(FakeHA.events[-1]["action"], "stop")
+
+
+class FlakyArchive(BaseHTTPRequestHandler):
+    """500 first, then cuts off halfway, then honors Range: the CHiME prefetch must still finish."""
+    blob = b""
+    hits = []
+
+    def do_GET(self):  # noqa: N802
+        self.hits.append(self.headers.get("Range"))
+        n = len(self.hits)
+        if n == 1:
+            self.send_response(500)
+            self.end_headers()
+            return
+        rng = self.headers.get("Range")
+        start = int(rng.split("=")[1].rstrip("-")) if rng else 0
+        body = self.blob[start:]
+        self.send_response(206 if start else 200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body[: len(body) // 2] if n == 2 else body)
+        if n == 2:
+            self.wfile.flush()
+            self.connection.close()
+
+    def log_message(self, *a):
+        pass
+
+
+class PrefetchTest(unittest.TestCase):
+    def test_chime_prefetch_retries_and_resumes(self):
+        import gzip
+        import importlib.util
+        import random
+        FlakyArchive.blob = gzip.compress(random.Random(1).randbytes(400_000))
+        FlakyArchive.hits = []
+        srv = serve(FlakyArchive)
+        tmp = Path(tempfile.mkdtemp())
+        os.environ.update(DATASETS_DIR=str(tmp), PREFETCH_TRIES="4",
+                          CHIME_URL=f"http://127.0.0.1:{srv.server_port}/chime_home.tar.gz")
+        spec = importlib.util.spec_from_file_location("ww_runner_prefetch", HERE / "ww_runner.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.time.sleep = lambda s: None
+        try:
+            self.assertIn("3 tries", mod.prefetch_chime())
+        finally:
+            mod.time.sleep = time.sleep
+        final = tmp / "downloads" / "chime_home.tar.gz"
+        self.assertEqual(final.read_bytes(), FlakyArchive.blob)
+        self.assertTrue(FlakyArchive.hits[2].startswith("bytes="))
+        self.assertEqual(mod.prefetch_chime(), "already downloaded")
 
 
 if __name__ == "__main__":

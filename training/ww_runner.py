@@ -42,7 +42,9 @@ Environment (set in the RunPod template; secrets via RunPod Secrets):
 
 from __future__ import annotations
 
+import gzip
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -85,6 +87,11 @@ GATE_VENV = Path(os.environ.get("GATE_VENV", "/data/gate-venv"))
 GATE = os.environ.get("GATE", "1") != "0"
 POLL_S = float(os.environ.get("POLL_S", "60"))
 WAIT_DATA_MIN = float(os.environ.get("WAIT_DATA_MIN", "120"))
+# The trainer fetches CHiME-Home with one plain curl from archive.org; that killed runs 2 and 3.
+DATASETS_DIR = Path(os.environ.get("DATASETS_DIR", "/data/training_datasets"))
+CHIME_URL = os.environ.get("CHIME_URL", "https://archive.org/download/chime-home/chime_home.tar.gz")
+PREFETCH = os.environ.get("PREFETCH", "1") != "0"
+PREFETCH_TRIES = int(os.environ.get("PREFETCH_TRIES", "8"))
 
 RUN_ID = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
 STARTED = time.monotonic()
@@ -227,6 +234,68 @@ def start_ack_server() -> None:
 # ------------------------------------------------------------------ the run
 def wavs(d: Path) -> list[Path]:
     return sorted(p for p in d.glob("*.wav") if p.is_file()) if d.is_dir() else []
+
+
+def gzip_ok(path: Path) -> bool:
+    try:
+        return subprocess.run(["gzip", "-t", str(path)], capture_output=True, timeout=3600).returncode == 0
+    except FileNotFoundError:
+        try:
+            with gzip.open(path, "rb") as f:
+                while f.read(1 << 20):
+                    pass
+            return True
+        except (OSError, EOFError):
+            return False
+
+
+def prefetch_chime() -> str:
+    """Put CHiME-Home where the trainer's setup_chime looks (downloads/chime_home.tar.gz) so it
+    skips its own single-shot curl. Resumes a cut-off download and retries with backoff."""
+    if any((DATASETS_DIR / "chime_16k").glob("*.wav")):
+        return "already converted"
+    dl = DATASETS_DIR / "downloads"
+    final = dl / "chime_home.tar.gz"
+    if final.exists():
+        if gzip_ok(final):
+            return "already downloaded"
+        final.unlink()
+    dl.mkdir(parents=True, exist_ok=True)
+    part = dl / "chime_home.tar.gz.part"
+    last = ""
+    for attempt in range(PREFETCH_TRIES):
+        if attempt:
+            time.sleep(min(300, 15 * 2 ** (attempt - 1)))
+        have = part.stat().st_size if part.exists() else 0
+        hdr = {"User-Agent": "melody-ww-runner/1"}
+        if have:
+            hdr["Range"] = f"bytes={have}-"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(CHIME_URL, headers=hdr), timeout=120) as r:
+                want = int(r.headers.get("Content-Length") or -1)
+                got = 0
+                with open(part, "ab" if have and r.status == 206 else "wb") as f:
+                    while chunk := r.read(1 << 20):
+                        f.write(chunk)
+                        got += len(chunk)
+                if 0 <= got < want:  # read(n) returns short instead of raising when the server hangs up
+                    raise http.client.IncompleteRead(b"", want - got)
+        except urllib.error.HTTPError as e:
+            if not (e.code == 416 and have):  # 416 with a part = nothing left to fetch
+                last = f"HTTP {e.code}"
+                log(f"CHiME try {attempt + 1}: {last}")
+                continue
+        except (OSError, http.client.HTTPException) as e:  # cut off: keep the part, resume next try
+            last = f"{type(e).__name__}: {e}"[:200]
+            log(f"CHiME try {attempt + 1}: {last} ({part.stat().st_size if part.exists() else 0} bytes so far)")
+            continue
+        if gzip_ok(part):
+            part.replace(final)
+            return f"downloaded ({final.stat().st_size >> 20} MB, {attempt + 1} tries)"
+        last = "archive failed gzip -t"
+        log(f"CHiME try {attempt + 1}: {last}; starting over")
+        part.unlink()
+    raise RuntimeError(f"CHiME-Home download failed after {PREFETCH_TRIES} tries ({last})")
 
 
 def wait_for_trainer() -> None:
@@ -513,6 +582,9 @@ def main() -> None:
             wait_for_data()
         restored = restore_cache()
         data = load_data()
+        if PREFETCH:
+            report("progress", phase="datasets", last_line="Fetching CHiME-Home (resumable, with retries)")
+            log(f"CHiME-Home: {prefetch_chime()}")
         report("training_started", restored_cached_clips=restored, **data)
         train()
         result = models()

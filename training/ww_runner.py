@@ -26,7 +26,11 @@ Environment (set in the RunPod template; secrets via RunPod Secrets):
   WAKE_PHRASE      default "Hey Melody"
   DATA_ROOT        default /data/b2/hey-melody
   ACK_PORT         default 8790 (expose it as an HTTP port in the template)
-  MAX_HOURS        hard cap for the whole run, default 8
+  MAX_HOURS        hard cap for the whole run, default 14 (run 4 on 2026-12-17
+                   was still generating samples at 8 h)
+  ATTACH, RUN_ID   ATTACH=1 follows a training that is already running on this pod
+                   (after the first runner died): no setup, no new /api/train.
+                   Pass the old RUN_ID to keep Home Assistant on the same run.
   ACK_WAIT_MIN     minutes to wait for Home Assistant's confirmation, default 120
   HOLDOUT_EVERY    hold back 1 in N real takes for the gate, default 4 (0 = none)
   DRY_RUN          1 = never stop or terminate the pod (for tests)
@@ -69,7 +73,7 @@ PHRASE = os.environ.get("WAKE_PHRASE", "Hey Melody")
 DATA_ROOT = Path(os.environ.get("DATA_ROOT", "/data/b2/hey-melody"))
 SAMPLES_DIR = Path(os.environ.get("SAMPLES_DIR", "/data/work/wake_word_samples"))
 ACK_PORT = int(os.environ.get("ACK_PORT", "8790"))
-MAX_HOURS = float(os.environ.get("MAX_HOURS", "8"))
+MAX_HOURS = float(os.environ.get("MAX_HOURS", "14"))
 ACK_WAIT_MIN = float(os.environ.get("ACK_WAIT_MIN", "120"))
 HOLDOUT_EVERY = int(os.environ.get("HOLDOUT_EVERY", "4"))
 DRY_RUN = os.environ.get("DRY_RUN", "") == "1"
@@ -100,7 +104,10 @@ DS_PREFIX = os.environ.get("B2_DS_PREFIX", "datasets/")
 DS_UPLOAD_WAIT_MIN = float(os.environ.get("DS_UPLOAD_WAIT_MIN", "90"))
 ARCHIVE_SUFFIXES = (".tar", ".tar.gz", ".tgz", ".zip", ".part")
 
-RUN_ID = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+RUN_ID = os.environ.get("RUN_ID") or time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+# ATTACH=1: a training run is already going on this pod (an earlier runner died or was
+# stopped). Skip setup and the train request; just follow it, save the model and stop.
+ATTACH = os.environ.get("ATTACH", "") == "1"
 STARTED = time.monotonic()
 ACK_TOKEN = secrets.token_urlsafe(24)
 ACKED = threading.Event()
@@ -529,6 +536,10 @@ def load_data() -> dict:
     pos = wavs(DATA_ROOT / "takes/positive")
     neg = wavs(DATA_ROOT / "takes/negative") + wavs(DATA_ROOT / "false-wakes")
     hold = [str(p.relative_to(DATA_ROOT)) for p in pos + neg if held_out(p)]
+    if ATTACH:  # already uploaded by the runner that started this training
+        return {"positives": len(pos) - sum(held_out(p) for p in pos),
+                "negatives": len(neg) - sum(held_out(p) for p in neg),
+                "holdout": hold}
     api("POST", "/api/start_session", {"phrase": PHRASE, "language": "en",
                                        "english_accent": "mixed", "tts_mode": "hybrid"})
     for p in pos:
@@ -576,9 +587,10 @@ def phase_of(lines: list[str]) -> tuple[str, int | None]:
 
 def train() -> dict:
     global UPLOADER
-    api("POST", "/api/train", {"allow_no_personal": False, "train_microwakeword": True,
-                               "train_openwakeword": False, "train_nanowakeword_cnn": False,
-                               "train_nanowakeword_gru": False})
+    if not ATTACH:
+            api("POST", "/api/train", {"allow_no_personal": False, "train_microwakeword": True,
+                                   "train_openwakeword": False, "train_nanowakeword_cnn": False,
+                                   "train_nanowakeword_gru": False})
     last_phase, last_report = None, 0.0
     while True:
         if time.monotonic() - STARTED > MAX_HOURS * 3600:
@@ -692,20 +704,24 @@ def main() -> None:
     report("booted", trainer_url=proxy_url(8789), dry_run=DRY_RUN)
     try:
         wait_for_trainer()
-        if B2_KEY_ID and B2_APP_KEY:
-            b2_download()
+        if ATTACH:
+            data = load_data()
+            report("progress", phase="attached", last_line="Following the training that's already running")
         else:
-            wait_for_data()
-        restored = restore_cache()
-        data = load_data()
-        try:
-            log(f"dataset mirror: pulled {mirror_pull()} files")
-        except Exception as e:  # noqa: BLE001  fall back to the trainer's own downloads
-            log(f"dataset mirror pull failed: {e}")
-        if PREFETCH:
-            report("progress", phase="datasets", last_line="Fetching CHiME-Home (resumable, with retries)")
-            log(f"CHiME-Home: {prefetch_chime()}")
-        report("training_started", restored_cached_clips=restored, **data)
+            if B2_KEY_ID and B2_APP_KEY:
+                b2_download()
+            else:
+                wait_for_data()
+            restored = restore_cache()
+            data = load_data()
+            try:
+                log(f"dataset mirror: pulled {mirror_pull()} files")
+            except Exception as e:  # noqa: BLE001  fall back to the trainer's own downloads
+                log(f"dataset mirror pull failed: {e}")
+            if PREFETCH:
+                report("progress", phase="datasets", last_line="Fetching CHiME-Home (resumable, with retries)")
+                log(f"CHiME-Home: {prefetch_chime()}")
+            report("training_started", restored_cached_clips=restored, **data)
         train()
         result = models()
         model_file = next((f for f in result["files"] if f.endswith(".tflite")), None)

@@ -3,6 +3,7 @@
     python3 -m unittest training/test_ww_runner.py
 """
 
+import hashlib
 import json
 import os
 import subprocess
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -128,9 +130,18 @@ class FakeB2(BaseHTTPRequestHandler):
         return self._json({}, 404)
 
     def do_POST(self):  # noqa: N802
-        q = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        assert q["bucketId"] == "bkt" and q["prefix"] == "hey-melody/"
-        names = sorted(self.files)
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/upload":
+            assert self.headers["Authorization"] == "up-tok"
+            assert hashlib.sha1(body).hexdigest() == self.headers["X-Bz-Content-Sha1"]
+            self.files[urllib.parse.unquote(self.headers["X-Bz-File-Name"])] = body
+            return self._json({"fileId": "f"})
+        q = json.loads(body)
+        if self.path.endswith("/b2_get_upload_url"):
+            base = f"http://127.0.0.1:{self.server.server_port}"
+            return self._json({"uploadUrl": base + "/upload", "authorizationToken": "up-tok"})
+        assert q["bucketId"] == "bkt" and q["prefix"] in ("hey-melody/", "datasets/")
+        names = sorted(n for n in self.files if n.startswith(q["prefix"]))
         start = names.index(q["startFileName"]) if q.get("startFileName") else 0
         page = names[start:start + 500]  # small pages to exercise paging
         nxt = names[start + 500] if start + 500 < len(names) else None
@@ -208,6 +219,34 @@ class RunnerTest(unittest.TestCase):
         started = next(e for e in FakeHA.events if e["event"] == "training_started")
         self.assertEqual(started["restored_cached_clips"], 1200)
         self.assertEqual(FakeHA.events[-1]["action"], "terminate")
+
+    def test_dataset_mirror_push_then_pull(self):
+        FakeB2.files = {}
+        b2 = serve(FakeB2)
+        keys = dict(B2_DS_KEY_ID="kid", B2_DS_APP_KEY="key", B2_API=f"http://127.0.0.1:{b2.server_port}")
+        ds = self.tmp / "datasets"
+        for rel, body in (("chime_16k/a.wav", b"a" * 300), ("fma_16k/sub/b.wav", b"b" * 200),
+                          ("downloads/chime_filecount", b"1\n"), ("downloads/chime_home.tar.gz", b"x"),
+                          ("chime/raw.48kHz.wav", b"r")):
+            (ds / rel).parent.mkdir(parents=True, exist_ok=True)
+            (ds / rel).write_bytes(body)
+        p, _ = self.run_runner(DATASETS_DIR=str(ds), **keys)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        mirrored = sorted(n for n in FakeB2.files if n.startswith("datasets/"))
+        self.assertEqual(mirrored, ["datasets/chime_16k/a.wav", "datasets/downloads/chime_filecount",
+                                    "datasets/fma_16k/sub/b.wav"])
+        done = next(e for e in FakeHA.events if e["event"] == "done")
+        self.assertIn("uploaded 3 files", done["dataset_mirror"])
+        # a fresh pod pulls them back before training, and has nothing left to upload
+        FakeHA.events = []
+        FakeTrainer.state = {}
+        fresh = self.tmp / "fresh"
+        p, _ = self.run_runner(DATASETS_DIR=str(fresh), **keys)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual((fresh / "fma_16k/sub/b.wav").read_bytes(), b"b" * 200)
+        self.assertTrue((fresh / "downloads/chime_filecount").exists())
+        done = next(e for e in FakeHA.events if e["event"] == "done")
+        self.assertEqual(done["dataset_mirror"], "mirror complete")
 
     def test_no_ack_stops_instead_of_terminating(self):
         FakeHA.no_ack = True

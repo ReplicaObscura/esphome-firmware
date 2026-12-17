@@ -69,7 +69,7 @@ class FakeTrainer(BaseHTTPRequestHandler):
         if self.path == "/api/upload_captured_audio":
             s["neg_uploads"] = s.get("neg_uploads", 0) + 1
             assert b'name="event_type"' in body
-            return self._json({"ok": True, "saved_as": f"cap_{s['neg_uploads']}.wav"})
+            return self._json({"ok": True, "item": {"saved_as": f"cap_{s['neg_uploads']}.wav", "original_name": "x.wav"}})
         if self.path == "/api/upload_personal_sample":
             s["pos_uploads"] = s.get("pos_uploads", 0) + 1
         return self._json({"ok": True})

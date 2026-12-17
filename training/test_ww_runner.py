@@ -203,6 +203,17 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("hey_melody.tflite", done["files"])
         self.assertTrue(done["files"]["hey_melody.tflite"]["sha256"])
 
+    def test_attach_follows_running_training(self):
+        p, events = self.run_runner(ATTACH="1", RUN_ID="20261217-152257")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("training_started", events)
+        self.assertIn("done", events)
+        self.assertTrue(all(e["run_id"] == "20261217-152257" for e in FakeHA.events))
+        calls = FakeTrainer.state.get("calls", [])
+        self.assertNotIn("/api/train", calls)
+        self.assertNotIn("/api/start_session", calls)
+        self.assertFalse(any("upload" in c for c in calls))
+
     def test_b2_download_replaces_cloud_sync(self):
         FakeB2.files = {}
         src = self.tmp / "b2"

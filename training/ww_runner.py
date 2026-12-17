@@ -102,6 +102,17 @@ DS_KEY_ID = os.environ.get("B2_DS_KEY_ID", "")
 DS_APP_KEY = os.environ.get("B2_DS_APP_KEY", "")
 DS_PREFIX = os.environ.get("B2_DS_PREFIX", "datasets/")
 DS_UPLOAD_WAIT_MIN = float(os.environ.get("DS_UPLOAD_WAIT_MIN", "90"))
+# Run cache, same key, under DS_PREFIX + "_cache/": what a fresh pod otherwise rebuilds for hours.
+# The trainer reuses each piece when it finds it: a healthy /data/.venv (skips the 40-80 min
+# setup), wake_word_samples/ with a .generation_manifest.json whose signature and wav count match
+# (skips 5-18 h of TTS), and wake_word_samples_augmented/ with .augmentation_version that is
+# newer than wake_word_samples/0.wav (skips 1.5-4 h of augmentation).
+CACHE = os.environ.get("CACHE", "1") != "0"
+CACHE_PREFIX = DS_PREFIX + "_cache/"
+WORK_DIR = Path(os.environ.get("WORK_DIR", "/data/work"))
+VENV_ROOT = Path(os.environ.get("VENV_ROOT", "/data"))
+CACHE_VENVS = [d for d in os.environ.get("CACHE_VENVS", ".venv,.recorder-venv").split(",") if d]
+CACHE_CHUNK = int(float(os.environ.get("CACHE_CHUNK_MB", "256")) * (1 << 20))
 ARCHIVE_SUFFIXES = (".tar", ".tar.gz", ".tgz", ".zip", ".part")
 
 RUN_ID = os.environ.get("RUN_ID") or time.strftime("%Y%m%d-%H%M%S", time.gmtime())
@@ -364,7 +375,7 @@ def b2_session(key_id: str, app_key: str) -> dict:
     return sess
 
 
-def b2_list(sess: dict, prefix: str) -> list[tuple[str, int]]:
+def b2_list(sess: dict, prefix: str, ids: dict | None = None) -> list[tuple[str, int]]:
     hdr = {"Authorization": sess["token"], "Content-Type": "application/json"}
     names, start = [], None
     while True:
@@ -376,8 +387,11 @@ def b2_list(sess: dict, prefix: str) -> list[tuple[str, int]]:
         if code != 200:
             raise RuntimeError(f"B2 list failed ({code}): {body[:200]!r}")
         page = json.loads(body)
-        names += [(f["fileName"], f.get("contentLength", -1)) for f in page["files"]
-                  if f.get("action", "upload") == "upload"]
+        for f in page["files"]:
+            if f.get("action", "upload") == "upload":
+                names.append((f["fileName"], f.get("contentLength", -1)))
+                if ids is not None:
+                    ids[f["fileName"]] = f.get("fileId", "")
         start = page.get("nextFileName")
         if not start:
             return names
@@ -442,7 +456,7 @@ def mirror_pull() -> int:
     if not (DS_KEY_ID and DS_APP_KEY):
         return 0
     sess = b2_session(DS_KEY_ID, DS_APP_KEY)
-    names = b2_list(sess, DS_PREFIX)
+    names = [n for n in b2_list(sess, DS_PREFIX) if not n[0].startswith(CACHE_PREFIX)]
     if not names:
         return 0
     report("progress", phase="datasets", last_line=f"Pulling {len(names)} noise-set files from the B2 mirror")
@@ -509,6 +523,160 @@ def mirror_wait() -> str | None:
         return None
     UPLOADER.join(DS_UPLOAD_WAIT_MIN * 60)
     return UPLOADER.result if not UPLOADER.is_alive() else "still uploading when the run ended"
+
+
+def cache_work_files() -> dict[str, Path]:
+    """Generated samples and their augmented features, only when the trainer finished them."""
+    out = {}
+    samples, aug = WORK_DIR / "wake_word_samples", WORK_DIR / "wake_word_samples_augmented"
+    if not (samples / ".generation_manifest.json").is_file():
+        return out
+    dirs = [samples] + ([aug] if (aug / ".augmentation_version").is_file() else [])
+    for d in dirs:
+        for f in d.rglob("*"):
+            if f.is_file():
+                out["work/" + str(f.relative_to(WORK_DIR))] = f
+    return out
+
+
+def cache_objects(rel: str, f: Path) -> list[tuple[str, Path, int, int]]:
+    """(object name, file, offset, length): big files go up in CACHE_CHUNK pieces."""
+    size = f.stat().st_size
+    if size <= CACHE_CHUNK:
+        return [(CACHE_PREFIX + rel, f, 0, size)]
+    return [(f"{CACHE_PREFIX}{rel}.chunk{i:04d}", f, off, min(CACHE_CHUNK, size - off))
+            for i, off in enumerate(range(0, size, CACHE_CHUNK))]
+
+
+def b2_put_all(sess: dict, items: list[tuple[str, Path, int, int]], threads: int = 8) -> int:
+    slot = threading.local()
+
+    def put(item):
+        name, f, off, length = item
+        with open(f, "rb") as fh:
+            fh.seek(off)
+            data = fh.read(length)
+        for attempt in range(5):
+            if not getattr(slot, "url", None):
+                slot.url, slot.tok = b2_upload_url(sess)
+            try:
+                code, body = request("POST", slot.url, data, {
+                    "Authorization": slot.tok, "X-Bz-File-Name": urllib.parse.quote(name),
+                    "Content-Type": "b2/x-auto", "X-Bz-Content-Sha1": hashlib.sha1(data).hexdigest()}, 600)
+            except OSError as e:
+                code, body = 0, str(e).encode()
+            if code == 200:
+                return len(data)
+            slot.url = None
+            time.sleep(2 ** attempt)
+        raise RuntimeError(f"B2 upload failed for {name} ({code}): {body[:200]!r}")
+
+    with ThreadPoolExecutor(threads) as pool:
+        return sum(pool.map(put, items))
+
+
+def cache_push() -> str:
+    """After training: save what the next pod would otherwise rebuild. Never fatal."""
+    if not (CACHE and DS_KEY_ID and DS_APP_KEY):
+        return "off"
+    sess = b2_session(DS_KEY_ID, DS_APP_KEY)
+    ids: dict = {}
+    have = dict(b2_list(sess, CACHE_PREFIX, ids))
+    items, tars, notes = [], [], []
+    work = cache_work_files()
+    for rel, f in work.items():
+        items += cache_objects(rel, f)
+    stage = VENV_ROOT / ".ww-cache"
+    for name in CACHE_VENVS:
+        src = VENV_ROOT / name
+        key = f"{CACHE_PREFIX}venv/{name}.tar"
+        if not (src / "bin" / "python").exists():
+            continue
+        if any(n == key or n.startswith(key + ".chunk") for n in have):
+            notes.append(f"{name} already cached")
+            continue
+        stage.mkdir(parents=True, exist_ok=True)
+        tar = stage / f"{name}.tar"
+        subprocess.run(["tar", "-cf", str(tar), "-C", str(VENV_ROOT), name], check=True, timeout=7200)
+        tars.append(tar)
+        items += cache_objects(f"venv/{name}.tar", tar)
+    try:
+        todo = [it for it in items if have.get(it[0]) != it[3]]
+        sent = b2_put_all(sess, todo) if todo else 0
+    finally:
+        for t in tars:
+            t.unlink(missing_ok=True)
+        shutil.rmtree(stage, ignore_errors=True)
+    # A new sample set replaces the old one: stale work/ objects would break the wav count.
+    keep = {it[0] for it in items}
+    stale = [n for n in have if n.startswith(CACHE_PREFIX + "work/") and n not in keep] if work else []
+    for n in stale:
+        request("POST", f"{sess['api_url']}/b2api/v3/b2_delete_file_version",
+                json.dumps({"fileName": n, "fileId": ids.get(n, "")}).encode(),
+                {"Authorization": sess["token"], "Content-Type": "application/json"}, 30)
+    notes.insert(0, f"uploaded {len(todo)} objects ({sent >> 20} MB), {len(work)} sample/feature files cached")
+    if stale:
+        notes.append(f"removed {len(stale)} stale")
+    return "; ".join(notes)
+
+
+def cache_pull() -> str:
+    """Before training: put the cached venvs, samples and features back where the trainer looks."""
+    if not (CACHE and DS_KEY_ID and DS_APP_KEY):
+        return "off"
+    sess = b2_session(DS_KEY_ID, DS_APP_KEY)
+    names = b2_list(sess, CACHE_PREFIX)
+    if not names:
+        return "empty"
+    want = []
+    venvs = {n[len(CACHE_PREFIX) + 5:].split(".tar")[0] for n, _ in names if n.startswith(CACHE_PREFIX + "venv/")}
+    venvs = {v for v in venvs if not (VENV_ROOT / v / "bin" / "python").exists()}
+    have_work = (WORK_DIR / "wake_word_samples" / ".generation_manifest.json").is_file()
+    for n, size in names:
+        rel = n[len(CACHE_PREFIX):]
+        if rel.startswith("venv/") and rel[5:].split(".tar")[0] in venvs:
+            want.append((n, size))
+        elif rel.startswith("work/") and not have_work:
+            want.append((n, size))
+    if not want:
+        return "nothing to restore"
+    report("progress", phase="datasets", last_line=f"Restoring {len(want)} cached files from B2")
+    stage = VENV_ROOT / ".ww-cache"
+    b2_fetch_all(sess, want, CACHE_PREFIX, stage)
+    # glue chunked files back together
+    chunks: dict[Path, list[Path]] = {}
+    for p in stage.rglob("*.chunk[0-9][0-9][0-9][0-9]"):
+        chunks.setdefault(p.with_name(p.name.rsplit(".chunk", 1)[0]), []).append(p)
+    for dst, parts in chunks.items():
+        with open(dst, "wb") as out:
+            for part in sorted(parts):
+                with open(part, "rb") as fh:
+                    shutil.copyfileobj(fh, out, 16 << 20)
+                part.unlink()
+    notes = []
+    for v in sorted(venvs):
+        tar = stage / "venv" / f"{v}.tar"
+        if tar.is_file():
+            subprocess.run(["tar", "-xf", str(tar), "-C", str(VENV_ROOT)], check=True, timeout=7200)
+            tar.unlink()
+            notes.append(v)
+    restored = 0
+    if (stage / "work").is_dir():
+        WORK_DIR.mkdir(parents=True, exist_ok=True)
+        for d in sorted((stage / "work").iterdir()):
+            dst = WORK_DIR / d.name
+            if dst.exists():
+                shutil.rmtree(dst) if dst.is_dir() else dst.unlink()
+            d.replace(dst)
+            restored += sum(1 for f in dst.rglob("*") if f.is_file())
+        # the trainer re-augments when wake_word_samples/0.wav is newer than the features
+        old, new = time.time() - 3600, time.time()
+        for f in (WORK_DIR / "wake_word_samples").rglob("*"):
+            os.utime(f, (old, old))
+        for f in (WORK_DIR / "wake_word_samples_augmented").rglob("*"):
+            os.utime(f, (new, new))
+    shutil.rmtree(stage, ignore_errors=True)
+    return f"restored venvs {notes or 'none'}, {restored} sample/feature files"
 
 
 def restore_cache() -> int:
@@ -699,6 +867,16 @@ def gate(new_model: Path, holdout: list[str]) -> dict:
         return {"error": str(e)[:300]}
 
 
+def save_cache() -> str:
+    report("progress", phase="finishing", last_line="Saving samples and trainer setup to B2 for next time")
+    try:
+        r = cache_push()
+    except Exception as e:  # noqa: BLE001  never fatal: the model matters more
+        r = f"failed: {e}"[:300]
+    log(f"run cache: {r}")
+    return r
+
+
 def main() -> None:
     start_ack_server()
     report("booted", trainer_url=proxy_url(8789), dry_run=DRY_RUN)
@@ -706,12 +884,18 @@ def main() -> None:
         wait_for_trainer()
         if ATTACH:
             data = load_data()
+            cached = None
             report("progress", phase="attached", last_line="Following the training that's already running")
         else:
             if B2_KEY_ID and B2_APP_KEY:
                 b2_download()
             else:
                 wait_for_data()
+            try:
+                cached = cache_pull()
+            except Exception as e:  # noqa: BLE001  a cold start still works, just slower
+                cached = f"failed: {e}"[:300]
+            log(f"run cache: {cached}")
             restored = restore_cache()
             data = load_data()
             try:
@@ -721,7 +905,7 @@ def main() -> None:
             if PREFETCH:
                 report("progress", phase="datasets", last_line="Fetching CHiME-Home (resumable, with retries)")
                 log(f"CHiME-Home: {prefetch_chime()}")
-            report("training_started", restored_cached_clips=restored, **data)
+            report("training_started", restored_cached_clips=restored, run_cache=cached, **data)
         train()
         result = models()
         model_file = next((f for f in result["files"] if f.endswith(".tflite")), None)
@@ -734,12 +918,14 @@ def main() -> None:
                 result["gate"] = gate(new, data["holdout"])
     except Exception as e:  # noqa: BLE001
         mirror_wait()
+        save_cache()
         report("failed", message=str(e)[:500])
         finish(False, "failed")
         return
     mirror = mirror_wait()
     if mirror:
         result["dataset_mirror"] = mirror
+    result["run_cache"] = save_cache()
     report("done", ack_url=proxy_url(ACK_PORT) + "/ack", ack_token=ACK_TOKEN, **result)
     if ACKED.wait(ACK_WAIT_MIN * 60):
         finish(True, "model saved by Home Assistant")

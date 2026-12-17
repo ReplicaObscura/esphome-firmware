@@ -37,6 +37,18 @@ converted `*_16k` folders and their `downloads/*_filecount` files and skip Audio
 is past its dataset step, it uploads whatever the mirror is missing in the background and waits for that (up to
 `DS_UPLOAD_WAIT_MIN`, 90) before reporting done; the result is in the done report as `dataset_mirror`. Raw archives and
 unconverted folders are never mirrored. Without the key, nothing changes.
+
+**Run cache in B2** (same key, `datasets/_cache/`). A fresh pod used to rebuild three things for hours: the trainer's
+venvs (`/data/.venv` ~19 GB, `/data/.recorder-venv` ~11 GB; 40-80 min), the 50k synthetic samples (5-18 h) and their
+augmented features (1.5-4 h). After a run (done or failed) the runner saves `work/wake_word_samples/` (only with its
+`.generation_manifest.json`), `work/wake_word_samples_augmented/` (only with `.augmentation_version`) and a tar of each
+venv (once per image), in `CACHE_CHUNK_MB` (256) pieces, and deletes stale sample objects. Before training it restores
+them and makes the features newer than `0.wav`, which is what the trainer checks to skip augmentation. The trainer only
+reuses samples when the manifest signature and wav count match, so a phrase or voice-setting change regenerates.
+Your own takes never go in the cache. `CACHE=0` turns it off.
+
+**ATTACH=1** (with the old `RUN_ID`) follows a training that is already running on the pod, e.g. after the first
+runner died: no setup, no new `/api/train`, then the usual model save, cache save and done report.
   - `REC_PORT=8789`
   - `HA_WEBHOOK_URL={{ RUNPOD_SECRET_ha_wakeword_webhook }}` (a RunPod secret holding
     `https://<Nabu Casa URL>/api/webhook/<wake_word_training_webhook_id>`)

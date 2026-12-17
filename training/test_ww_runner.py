@@ -137,16 +137,20 @@ class FakeB2(BaseHTTPRequestHandler):
             self.files[urllib.parse.unquote(self.headers["X-Bz-File-Name"])] = body
             return self._json({"fileId": "f"})
         q = json.loads(body)
+        if self.path.endswith("/b2_delete_file_version"):
+            assert q["fileId"] == "id:" + q["fileName"]
+            self.files.pop(q["fileName"], None)
+            return self._json({"fileName": q["fileName"]})
         if self.path.endswith("/b2_get_upload_url"):
             base = f"http://127.0.0.1:{self.server.server_port}"
             return self._json({"uploadUrl": base + "/upload", "authorizationToken": "up-tok"})
-        assert q["bucketId"] == "bkt" and q["prefix"] in ("hey-melody/", "datasets/")
+        assert q["bucketId"] == "bkt" and q["prefix"] in ("hey-melody/", "datasets/", "datasets/_cache/")
         names = sorted(n for n in self.files if n.startswith(q["prefix"]))
         start = names.index(q["startFileName"]) if q.get("startFileName") else 0
         page = names[start:start + 500]  # small pages to exercise paging
         nxt = names[start + 500] if start + 500 < len(names) else None
         return self._json({"files": [{"fileName": n, "contentLength": len(self.files[n]),
-                                      "action": "upload"} for n in page], "nextFileName": nxt})
+                                      "fileId": "id:" + n, "action": "upload"} for n in page], "nextFileName": nxt})
 
     def log_message(self, *a):
         pass
@@ -176,7 +180,8 @@ class RunnerTest(unittest.TestCase):
                    HA_WEBHOOK_URL=f"http://127.0.0.1:{self.ha.server_port}/api/webhook/x",
                    DATA_ROOT=str(self.tmp / "b2"), SAMPLES_DIR=str(self.tmp / "samples"),
                    ACK_PORT="18790", POLL_S="0.05", ACK_WAIT_MIN="0.05", DRY_RUN="1",
-                   WAIT_DATA_MIN="1", PREFETCH="0", RUNPOD_POD_ID="", RUNPOD_API_KEY="", **extra)
+                   WAIT_DATA_MIN="1", PREFETCH="0", RUNPOD_POD_ID="", RUNPOD_API_KEY="",
+                   **{"CACHE": "0", **extra})
         # wait_for_data sleeps 60 s between checks; patch it out for the test
         code = ("import time, runpy; time.sleep = (lambda s, _r=time.sleep: _r(min(s, 0.05)));"
                 f"runpy.run_path({str(HERE / 'ww_runner.py')!r}, run_name='__main__')")
@@ -258,6 +263,59 @@ class RunnerTest(unittest.TestCase):
         self.assertTrue((fresh / "downloads/chime_filecount").exists())
         done = next(e for e in FakeHA.events if e["event"] == "done")
         self.assertEqual(done["dataset_mirror"], "mirror complete")
+
+    def test_run_cache_push_then_pull(self):
+        FakeB2.files = {}
+        b2 = serve(FakeB2)
+        keys = dict(B2_DS_KEY_ID="kid", B2_DS_APP_KEY="key", B2_API=f"http://127.0.0.1:{b2.server_port}",
+                    CACHE="1", CACHE_CHUNK_MB=str(100 / (1 << 20)))  # 100-byte chunks
+        root = self.tmp / "pod1"
+        files = {"work/wake_word_samples/0.wav": b"s" * 150, "work/wake_word_samples/1.wav": b"t" * 20,
+                 "work/wake_word_samples/.generation_manifest.json": b'{"signature": "x"}',
+                 "work/wake_word_samples_augmented/.augmentation_version": b"2\n",
+                 "work/wake_word_samples_augmented/testing/wakeword_mmap/data.ninja": b"n" * 230,
+                 "work/personal_augmented_features/p.npy": b"private",
+                 ".venv/bin/python": b"#!py", ".venv/lib/big.so": b"L" * 400,
+                 ".recorder-venv/bin/python": b"#!py2"}
+        for rel, body in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_bytes(body)
+        p, _ = self.run_runner(WORK_DIR=str(root / "work"), VENV_ROOT=str(root),
+                               DATASETS_DIR=str(self.tmp / "ds1"), **keys)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        cache = sorted(n for n in FakeB2.files if n.startswith("datasets/_cache/"))
+        self.assertIn("datasets/_cache/work/wake_word_samples/0.wav.chunk0001", cache)
+        self.assertIn("datasets/_cache/venv/.recorder-venv.tar.chunk0000", cache)
+        self.assertTrue(any(n.startswith("datasets/_cache/venv/.venv.tar.chunk") for n in cache))
+        self.assertFalse(any("personal" in n for n in cache))
+        self.assertFalse((root / ".ww-cache").exists())  # tars cleaned up
+        done = next(e for e in FakeHA.events if e["event"] == "done")
+        self.assertIn("5 sample/feature files cached", done["run_cache"])
+        # the noise-set mirror must not pull the cache into the datasets folder
+        FakeHA.events, FakeTrainer.state = [], {}
+        fresh = self.tmp / "pod2"
+        p, _ = self.run_runner(WORK_DIR=str(fresh / "work"), VENV_ROOT=str(fresh),
+                               DATASETS_DIR=str(self.tmp / "ds2"), **keys)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse((self.tmp / "ds2" / "_cache").exists())
+        for rel, body in files.items():
+            if "personal" not in rel:
+                self.assertEqual((fresh / rel).read_bytes(), body, rel)
+        s0 = (fresh / "work/wake_word_samples/0.wav").stat().st_mtime
+        ninja = (fresh / "work/wake_word_samples_augmented/testing/wakeword_mmap/data.ninja").stat().st_mtime
+        self.assertLess(s0, ninja)  # so the trainer skips augmentation
+        started = next(e for e in FakeHA.events if e["event"] == "training_started")
+        self.assertIn("restored venvs ['.recorder-venv', '.venv'], 5 sample/feature files", started["run_cache"])
+        self.assertEqual(started["restored_cached_clips"], 0)  # the old clip cache is not linked over it
+        # a new sample set replaces the old one in B2
+        FakeHA.events, FakeTrainer.state = [], {}
+        (fresh / "work/wake_word_samples/1.wav").unlink()
+        p, _ = self.run_runner(WORK_DIR=str(fresh / "work"), VENV_ROOT=str(fresh),
+                               DATASETS_DIR=str(self.tmp / "ds2"), **keys)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("datasets/_cache/work/wake_word_samples/1.wav", FakeB2.files)
+        done = next(e for e in FakeHA.events if e["event"] == "done")
+        self.assertIn(".venv already cached", done["run_cache"])
 
     def test_no_ack_stops_instead_of_terminating(self):
         FakeHA.no_ack = True

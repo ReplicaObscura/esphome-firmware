@@ -926,8 +926,13 @@ def main() -> None:
     if mirror:
         result["dataset_mirror"] = mirror
     result["run_cache"] = save_cache()
+    cache_failed = result["run_cache"].startswith("failed")
     report("done", ack_url=proxy_url(ACK_PORT) + "/ack", ack_token=ACK_TOKEN, **result)
     if ACKED.wait(ACK_WAIT_MIN * 60):
+        if cache_failed:
+            # The model is safe, but the samples only live on this disk: stop, don't delete.
+            finish(False, "model saved by Home Assistant, but the B2 run cache upload failed; "
+                          "disk kept so the samples can be saved by hand")
         finish(True, "model saved by Home Assistant")
     else:
         finish(False, f"no confirmation from Home Assistant within {ACK_WAIT_MIN:g} min")

@@ -317,6 +317,17 @@ class RunnerTest(unittest.TestCase):
         done = next(e for e in FakeHA.events if e["event"] == "done")
         self.assertIn(".venv already cached", done["run_cache"])
 
+    def test_failed_cache_upload_keeps_the_disk(self):
+        # B2 unreachable: the model is saved, but the samples exist only on the pod
+        p, events = self.run_runner(B2_DS_KEY_ID="kid", B2_DS_APP_KEY="key", B2_API="http://127.0.0.1:9",
+                                    CACHE="1", WORK_DIR=str(self.tmp / "work"), VENV_ROOT=str(self.tmp))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        done = next(e for e in FakeHA.events if e["event"] == "done")
+        self.assertTrue(done["run_cache"].startswith("failed"), done["run_cache"])
+        last = FakeHA.events[-1]
+        self.assertEqual((last["event"], last["action"]), ("shutting_down", "stop"))
+        self.assertIn("cache upload failed", last["reason"])
+
     def test_no_ack_stops_instead_of_terminating(self):
         FakeHA.no_ack = True
         _, events = self.run_runner()

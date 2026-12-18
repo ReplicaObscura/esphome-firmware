@@ -78,9 +78,10 @@ ACK_WAIT_MIN = float(os.environ.get("ACK_WAIT_MIN", "120"))
 HOLDOUT_EVERY = int(os.environ.get("HOLDOUT_EVERY", "4"))
 DRY_RUN = os.environ.get("DRY_RUN", "") == "1"
 POD_ID = os.environ.get("RUNPOD_POD_ID", "")
-API_KEY = os.environ.get("RUNPOD_API_KEY", "")
-B2_KEY_ID = os.environ.get("B2_KEY_ID", "")
-B2_APP_KEY = os.environ.get("B2_APP_KEY", "")
+# Keys are stripped: a pasted RunPod secret can carry a stray space (Dec 18: B2 401 all run).
+API_KEY = os.environ.get("RUNPOD_API_KEY", "").strip()
+B2_KEY_ID = os.environ.get("B2_KEY_ID", "").strip()
+B2_APP_KEY = os.environ.get("B2_APP_KEY", "").strip()
 B2_BUCKET = os.environ.get("B2_BUCKET", "wakeword-cache")
 B2_PREFIX = os.environ.get("B2_PREFIX", "hey-melody/")
 B2_API = os.environ.get("B2_API", "https://api.backblazeb2.com")
@@ -98,8 +99,8 @@ PREFETCH = os.environ.get("PREFETCH", "1") != "0"
 PREFETCH_TRIES = int(os.environ.get("PREFETCH_TRIES", "8"))
 # B2 mirror of the trainer's converted noise sets (*_16k folders + their filecount files), so a run
 # skips the AudioSet/FMA/CHiME download and conversion. Needs a key that can list/read/write DS_PREFIX.
-DS_KEY_ID = os.environ.get("B2_DS_KEY_ID", "")
-DS_APP_KEY = os.environ.get("B2_DS_APP_KEY", "")
+DS_KEY_ID = os.environ.get("B2_DS_KEY_ID", "").strip()
+DS_APP_KEY = os.environ.get("B2_DS_APP_KEY", "").strip()
 DS_PREFIX = os.environ.get("B2_DS_PREFIX", "datasets/")
 DS_UPLOAD_WAIT_MIN = float(os.environ.get("DS_UPLOAD_WAIT_MIN", "90"))
 # Run cache, same key, under DS_PREFIX + "_cache/": what a fresh pod otherwise rebuilds for hours.

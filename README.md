@@ -15,5 +15,5 @@ it with one tap, like the stock firmware.
 - Rollback: turn on the device's hidden "Stock firmware updates" switch;
   the update entity then offers the stock vendor firmware.
 
-Bluetooth proxies are NOT here: their firmware has Wi-Fi credentials baked
-in, so they stay in the ESPHome Builder (home-assistant-config, esphome/).
+The 9 Bluetooth proxies are here too (`devices/common/bt-proxy.yaml` is their
+shared, secret-free base; Wi-Fi and the API key stay on each device).

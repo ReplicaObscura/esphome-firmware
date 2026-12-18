@@ -66,6 +66,12 @@ bluetooth_proxy:
   active: true
 
 button:
+  # Plain reboot, so HA can restart the proxy (e.g. to make it rejoin the
+  # nearest Wi-Fi access point; ESP32s never roam back on their own).
+  - platform: restart
+    name: Restart
+    id: restart_button
+    entity_category: diagnostic
   - platform: safe_mode
     name: Safe mode boot
     id: safe_mode_boot

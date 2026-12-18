@@ -69,6 +69,7 @@ switch:
 # (device page > Wake word). Model files live in devices/wake_words/.
 # NOTE: the build version only hashes this file, so when the model files
 # change, touch something here (e.g. the date above) to get an update offer.
+# wake-word-model: e8211e47 v3 (training run 20261217-152257, shipped 2026-12-18)
 micro_wake_word:
   models:
     - model: wake_words/hey_melody.json

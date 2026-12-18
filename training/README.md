@@ -76,6 +76,8 @@ uses them to stop or terminate its own pod.
 5. On "done", HA saves the files to `/config/wake_word/runs/<run_id>/`, queues a commit,
    confirms to the pod, and the pod terminates. Without a confirmation within 2 hours
    the pod stops instead (keeps its disk; terminate it by hand after saving the files).
+   It also only stops when the B2 run-cache upload failed (`run_cache` starts with
+   "failed"), so the generated samples survive for a retry.
 6. The runner scores the held-back takes with the new model and the current one
    (`devices/wake_words/hey_melody.tflite` on main) and sends the counts with "done":
    how many "Hey Melody" takes and near-misses wake each model at 0.95 and 0.99.

@@ -31,6 +31,10 @@ esp32:
 
 logger:
 
+# Reset reason + free memory sensors below
+debug:
+  update_interval: 60s
+
 api:
   encryption: {}
 
@@ -66,6 +70,12 @@ bluetooth_proxy:
   active: true
 
 button:
+  # Plain reboot, so HA can restart the proxy (e.g. to make it rejoin the
+  # nearest Wi-Fi access point; ESP32s never roam back on their own).
+  - platform: restart
+    name: Restart
+    id: restart_button
+    entity_category: diagnostic
   - platform: safe_mode
     name: Safe mode boot
     id: safe_mode_boot
@@ -91,6 +101,32 @@ sensor:
   - platform: internal_temperature
     name: "Device temperature"
     id: device_temperature
+  - platform: debug
+    free:
+      name: "Free memory"
+      id: device_free_memory
+      entity_category: diagnostic
+    block:
+      name: "Largest free memory block"
+      id: device_largest_free_block
+      entity_category: diagnostic
+
+text_sensor:
+  # Which access point (BSSID) the proxy is on: shows Wi-Fi roams at a glance
+  - platform: wifi_info
+    ip_address:
+      name: "IP address"
+      entity_category: diagnostic
+    ssid:
+      name: "Wi-Fi network"
+      entity_category: diagnostic
+    bssid:
+      name: "Access point"
+      entity_category: diagnostic
+  - platform: debug
+    reset_reason:
+      name: "Last reboot reason"
+      entity_category: diagnostic
 
 light:
   - platform: status_led

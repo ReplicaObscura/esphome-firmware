@@ -19,6 +19,25 @@ hey-melody/
 The runner holds back one in four real takes (by file name hash) for testing the
 new model against the current one. `HOLDOUT_EVERY` changes that.
 
+## Scoring models on a fixed test set (`eval_models.py`)
+
+Run 4's model passed the gate and still woke on drums and phone handling, because the gate only
+had spoken takes. `eval_models.py` scores any number of models on a test folder with
+`positive/`, `near-miss/`, `false-wakes/` and `noise/` (long recordings, scored as false wakes
+per hour), each on its own and with the phone's speech filter (microWakeWord's VAD model,
+`--vad`). Its detection rules copy the app's `WakeDetector` and `SpeechGate`, and
+`test_eval_models.py` checks them against the same cases as the app's tests.
+
+```
+pip install pymicro-features ai-edge-litert numpy
+python -I eval_models.py TEST_DIR f30ca857.tflite e8211e47.tflite --vad vad.tflite
+```
+
+Put each model's micro manifest next to it with the same name (`e8211e47.json`) so its own
+cutoff is used. The test folder must never be used for training. The plan is a
+`hey-melody/test/` prefix in B2 that the runner never downloads into training, scored by the
+gate before a model is offered to ship.
+
 ## RunPod template (`hey-melody-wakeword-trainer`)
 
 - Image `ghcr.io/tatertotterson/microwakeword:v39`, RTX 4090, volume disk 300 GB at `/data`.

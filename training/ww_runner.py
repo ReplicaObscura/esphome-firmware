@@ -414,8 +414,23 @@ def b2_list(sess: dict, prefix: str, ids: dict | None = None) -> list[tuple[str,
             return names
 
 
+PULSE_S = int(os.environ.get("PULSE_S", "600"))  # a long B2 pull reports this often, so HA's 90-minute quiet backstop never fires mid-download
+
+
 def b2_fetch_all(sess: dict, names: list[tuple[str, int]], prefix: str, dest: Path) -> int:
     token, dl_url = sess["token"], sess["dl_url"]
+    lock, state = threading.Lock(), {"done": 0, "bytes": 0, "last": time.monotonic()}
+    total_gb = sum(size for _, size in names) / 1e9
+
+    def pulse(size: int) -> None:
+        with lock:
+            state["done"] += 1
+            state["bytes"] += size
+            if time.monotonic() - state["last"] < PULSE_S:
+                return
+            state["last"] = time.monotonic()
+            line = f"B2 download {state['done']}/{len(names)} files, {state['bytes'] / 1e9:.1f} of {total_gb:.1f} GB"
+        report("progress", phase="datasets", last_line=line)
 
     def fetch(item):
         name, size = item
@@ -424,6 +439,7 @@ def b2_fetch_all(sess: dict, names: list[tuple[str, int]], prefix: str, dest: Pa
             return 0
         dst = dest / rel
         if dst.exists() and dst.stat().st_size == size:
+            pulse(size)
             return 0
         dst.parent.mkdir(parents=True, exist_ok=True)
         url = f"{dl_url}/file/{B2_BUCKET}/" + urllib.parse.quote(name)
@@ -433,6 +449,7 @@ def b2_fetch_all(sess: dict, names: list[tuple[str, int]], prefix: str, dest: Pa
                 tmp = dst.with_suffix(dst.suffix + ".part")
                 tmp.write_bytes(data)
                 tmp.replace(dst)
+                pulse(size)
                 return 1
             time.sleep(2 ** attempt)
         raise RuntimeError(f"B2 download failed for {name} ({code})")

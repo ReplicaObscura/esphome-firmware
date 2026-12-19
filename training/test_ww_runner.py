@@ -235,10 +235,13 @@ class RunnerTest(RunnerBase):
             FakeB2.files["hey-melody/" + str(f.relative_to(src))] = f.read_bytes()
         self.tmp = Path(tempfile.mkdtemp())  # empty DATA_ROOT: everything must come from B2
         b2 = serve(FakeB2)
-        p, events = self.run_runner(B2_KEY_ID="kid", B2_APP_KEY="key",
+        p, events = self.run_runner(B2_KEY_ID="kid", B2_APP_KEY="key", PULSE_S="0",
                                     B2_API=f"http://127.0.0.1:{b2.server_port}")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("downloading_data", events)
+        # long pulls keep HA's quiet backstop fed
+        self.assertTrue(any(e["event"] == "progress" and str(e.get("last_line", "")).startswith("B2 download ")
+                            for e in FakeHA.events))
         self.assertNotIn("waiting_for_data", events)
         self.assertEqual(len(list((self.tmp / "b2").rglob("*.wav"))), len(FakeB2.files))
         started = next(e for e in FakeHA.events if e["event"] == "training_started")

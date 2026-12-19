@@ -14,6 +14,10 @@ hey-melody/
   takes/positive/*.wav  real "Hey Melody" takes, any speaker (lana_..., raven_...)
   takes/negative/*.wav  near-miss takes ("Melody", "Hey Mel", ...)
   false-wakes/*.wav     clips the phone app marked "Not for you" (uploaded by the app)
+  noise/*.wav           room sound (minutes long: quiet room, music, TV, handling the phone);
+                        the runner cuts it into 3 s negatives
+  test/{positive,near-miss,false-wakes,noise}/   the fixed test set: never trained on,
+                        scored by eval_models.py for the scorecard
 ```
 
 The runner holds back one in four real takes (by file name hash) for testing the
@@ -37,6 +41,24 @@ Put each model's micro manifest next to it with the same name (`e8211e47.json`) 
 cutoff is used. The test folder must never be used for training. The plan is a
 `hey-melody/test/` prefix in B2 that the runner never downloads into training, scored by the
 gate before a model is offered to ship.
+
+## Cache check (`CHECK=1`)
+
+Before paying for a real run, `CHECK=1` proves the B2 run cache works. The runner restores
+everything exactly as a real run does, starts training, and watches the trainer's log only until
+it says whether it reuses the cached voices ("Reusing the matching ...") and features
+("Augmentation not required", or training steps starting). It then lists the trainer's API (can
+one session train more than once?), scores the shipped model on `test/`, reports `checked` with
+`verdict` pass / fail / unclear plus the log tail, and terminates the pod. It never uploads the
+run cache, so a check can't overwrite it. `CHECK_MIN` (45) caps the wait for an answer. HA starts
+it on the cheapest available GPU (the trainer needs an NVIDIA GPU, and CPU pods can't take the
+template's volume disk).
+
+## Scorecard
+
+After a real run the done report carries `scorecard`: `eval_models.py` on `test/` for the new
+model and the shipped one (with its manifest's cutoff), raw and with the speech filter. The old
+held-back `gate` stays next to it until the test set is big enough.
 
 ## RunPod template (`hey-melody-wakeword-trainer`)
 

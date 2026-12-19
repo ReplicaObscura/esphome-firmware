@@ -41,7 +41,17 @@ Environment (set in the RunPod template; secrets via RunPod Secrets):
   GATE             0 = skip the held-back comparison
   CURRENT_MODEL_URL  model the new one is compared with in the gate (default:
                    devices/wake_words/hey_melody.tflite on esphome-firmware main)
+  CHECK            1 = cache check, no training (Lana 2026-12-19): restore everything from B2,
+                   start the trainer like a real run and watch only until its log shows whether it
+                   reuses the cached voices and features, then score the current model on the test
+                   set and terminate. Never uploads the run cache. Reports "checked".
+  CHECK_MIN        minutes after the train request to reach a verdict, default 45
+  EVAL_URL, VAD_URL  eval_models.py and microWakeWord's vad.tflite for the gate and the check
   RUNPOD_POD_ID, RUNPOD_API_KEY   set by RunPod in every pod
+
+B2 layout the runner reads (under B2_PREFIX): takes/positive, takes/negative, false-wakes and
+noise/ (long room-sound recordings, cut into 3 s negatives) go into training; test/ never does.
+test/ is the fixed test set (positive, near-miss, false-wakes, noise) eval_models.py scores.
 """
 
 from __future__ import annotations
@@ -120,6 +130,12 @@ RUN_ID = os.environ.get("RUN_ID") or time.strftime("%Y%m%d-%H%M%S", time.gmtime(
 # ATTACH=1: a training run is already going on this pod (an earlier runner died or was
 # stopped). Skip setup and the train request; just follow it, save the model and stop.
 ATTACH = os.environ.get("ATTACH", "") == "1"
+CHECK = os.environ.get("CHECK", "") == "1"
+CHECK_MIN = float(os.environ.get("CHECK_MIN", "45"))
+RAW = "https://raw.githubusercontent.com/ReplicaObscura/esphome-firmware/main/"
+EVAL_URL = os.environ.get("EVAL_URL", RAW + "training/eval_models.py")
+VAD_URL = os.environ.get("VAD_URL", "https://raw.githubusercontent.com/esphome/micro-wake-word-models/main/models/v2/vad")
+NOISE_CLIP_S = 3
 STARTED = time.monotonic()
 ACK_TOKEN = secrets.token_urlsafe(24)
 ACKED = threading.Event()
@@ -701,21 +717,50 @@ def held_out(p: Path) -> bool:
     return int(hashlib.sha1(p.name.encode()).hexdigest(), 16) % HOLDOUT_EVERY == 0
 
 
+def noise_clips() -> list[Path]:
+    """Room sound (noise/*.wav, minutes long) cut into NOISE_CLIP_S pieces the trainer takes as negatives."""
+    import wave
+    out_dir = DATA_ROOT / ".noise_clips"
+    out = []
+    for src in wavs(DATA_ROOT / "noise"):
+        try:
+            with wave.open(str(src)) as w:
+                params, rate = w.getparams(), w.getframerate()
+                step = rate * NOISE_CLIP_S
+                k = 0
+                while True:
+                    frames = w.readframes(step)
+                    if len(frames) < step * params.sampwidth * params.nchannels:
+                        break  # a short tail isn't worth a clip
+                    dst = out_dir / f"{src.stem}_{k:03d}.wav"
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    with wave.open(str(dst), "wb") as o:
+                        o.setparams(params)
+                        o.writeframes(frames)
+                    out.append(dst)
+                    k += 1
+        except (wave.Error, EOFError) as e:
+            log(f"room sound {src.name} skipped: {e}")
+    return out
+
+
 def load_data() -> dict:
     pos = wavs(DATA_ROOT / "takes/positive")
     neg = wavs(DATA_ROOT / "takes/negative") + wavs(DATA_ROOT / "false-wakes")
+    noise = noise_clips()
     hold = [str(p.relative_to(DATA_ROOT)) for p in pos + neg if held_out(p)]
+    counts = {"positives": len(pos) - sum(held_out(p) for p in pos),
+              "negatives": len(neg) - sum(held_out(p) for p in neg),
+              "room_sound_clips": len(noise), "holdout": hold}
     if ATTACH:  # already uploaded by the runner that started this training
-        return {"positives": len(pos) - sum(held_out(p) for p in pos),
-                "negatives": len(neg) - sum(held_out(p) for p in neg),
-                "holdout": hold}
+        return counts
     api("POST", "/api/start_session", {"phrase": PHRASE, "language": "en",
                                        "english_accent": "mixed", "tts_mode": "hybrid"})
     for p in pos:
         if not held_out(p):
             upload("/api/upload_personal_sample", {}, p)
-    for p in neg:
-        if held_out(p):
+    for p in neg + noise:
+        if p in neg and held_out(p):
             continue
         r = upload("/api/upload_captured_audio",
                    {"source_device": "ww_runner", "wake_word": PHRASE,
@@ -725,9 +770,7 @@ def load_data() -> dict:
         if not saved:
             raise RuntimeError(f"no saved_as for {p.name}: {str(r)[:200]}")
         api("POST", f"/api/captured_audio/{saved}/mark_negative")
-    return {"positives": len(pos) - sum(held_out(p) for p in pos),
-            "negatives": len(neg) - sum(held_out(p) for p in neg),
-            "holdout": hold}
+    return counts
 
 
 STEP_RE = re.compile(r"Step (\d+)")
@@ -831,24 +874,83 @@ print(json.dumps({f: round(score(model, f), 4) for f in files}))
 '''
 
 
+def gate_python() -> Path:
+    py = GATE_VENV / "bin/python"
+    if not py.exists():
+        subprocess.run([sys.executable, "-m", "venv", str(GATE_VENV)], check=True)
+        subprocess.run([str(py), "-m", "pip", "install", "-q", "pymicro-features",
+                        "ai-edge-litert", "numpy"], check=True, timeout=900)
+    return py
+
+
+def current_model() -> Path | None:
+    """The shipped model (and its manifest, so eval_models uses its cutoff)."""
+    cur = GATE_VENV / "current.tflite"
+    code, data = request("GET", CURRENT_MODEL_URL, timeout=60)
+    if code != 200:
+        return None
+    GATE_VENV.mkdir(parents=True, exist_ok=True)
+    cur.write_bytes(data)
+    code, spec = request("GET", CURRENT_MODEL_URL.rsplit(".", 1)[0] + ".json", timeout=60)
+    if code == 200:
+        cur.with_suffix(".json").write_bytes(spec)
+    return cur
+
+
+def eval_tools() -> tuple[Path, Path | None]:
+    """eval_models.py (next to this file in tests, else from EVAL_URL) and the VAD model."""
+    GATE_VENV.mkdir(parents=True, exist_ok=True)
+    script = GATE_VENV / "eval_models.py"
+    here = Path(__file__).with_name("eval_models.py")
+    if here.is_file():
+        shutil.copy2(here, script)
+    else:
+        code, data = request("GET", EVAL_URL, timeout=60)
+        if code != 200:
+            raise RuntimeError(f"eval_models.py download -> {code}")
+        script.write_bytes(data)
+    vad = GATE_VENV / "vad.tflite"
+    for ext in (".tflite", ".json"):
+        if not vad.with_suffix(ext).exists():
+            code, data = request("GET", VAD_URL + ext, timeout=60)
+            if code == 200:
+                vad.with_suffix(ext).write_bytes(data)
+    return script, vad if vad.exists() else None
+
+
+def scorecard(models_: dict[str, Path]) -> dict:
+    """Score models on the fixed test set (B2 test/), raw and with the speech filter. Never fatal."""
+    test = DATA_ROOT / "test"
+    if not any(test.rglob("*.wav")):
+        return {"error": "no test set yet (B2 hey-melody/test/ is empty)"}
+    try:
+        py = gate_python()
+        script, vad = eval_tools()
+        cmd = [str(py), "-I", str(script), str(test), *map(str, models_.values()), "--json"]
+        if vad:
+            cmd += ["--vad", str(vad)]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, check=True)
+        out = json.loads(r.stdout)
+        tags = {hashlib.sha256(p.read_bytes()).hexdigest()[:8]: label for label, p in models_.items()}
+        for tag, row in out.items():
+            row["label"] = tags.get(tag, "")
+        return out
+    except Exception as e:  # noqa: BLE001
+        return {"error": str(e)[:300]}
+
+
 def gate(new_model: Path, holdout: list[str]) -> dict:
     """Score held-back takes with the new and the current model (never fatal)."""
     try:
         files = [str(DATA_ROOT / h) for h in holdout]
         if not files:
             return {"error": "no held-back takes"}
-        py = GATE_VENV / "bin/python"
-        if not py.exists():
-            subprocess.run([sys.executable, "-m", "venv", str(GATE_VENV)], check=True)
-            subprocess.run([str(py), "-m", "pip", "install", "-q", "pymicro-features",
-                            "ai-edge-litert", "numpy"], check=True, timeout=900)
+        py = gate_python()
         script = GATE_VENV / "gate_score.py"
         script.write_text(GATE_PY)
-        cur = GATE_VENV / "current.tflite"
-        code, data = request("GET", CURRENT_MODEL_URL, timeout=60)
         models_ = {"new": str(new_model)}
-        if code == 200:
-            cur.write_bytes(data)
+        cur = current_model()
+        if cur:
             models_["current"] = str(cur)
         out = {}
         for label, m in models_.items():
@@ -866,6 +968,60 @@ def gate(new_model: Path, holdout: list[str]) -> dict:
         return out
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)[:300]}
+
+
+# What the trainer logs when it finds each cached piece (trainer v39, read on the pod 2026-12-17).
+REUSE_SAMPLES = "reusing the matching"
+REUSE_FEATURES = "augmentation not required"
+REUSE_VENV = "healthy training venv"
+# Signs it is rebuilding instead: generation or augmentation with a progress count.
+REBUILD_RE = re.compile(r"(?i)\b(generat\w*|synthesi\w*|augment\w*)\b[^\n]*?\b\d+\s*/\s*\d+")
+
+
+def check_verdict(lines: list[str]) -> dict:
+    """Reads the trainer's log: does it reuse the cached voices and features?"""
+    text = "\n".join(lines).lower()
+    samples = REUSE_SAMPLES in text
+    features = REUSE_FEATURES in text or STEP_RE.search("\n".join(lines)) is not None
+    markers = (REUSE_SAMPLES, REUSE_FEATURES, REUSE_VENV)
+    rebuilding = [l for l in lines if REBUILD_RE.search(l) and not any(m in l.lower() for m in markers)]
+    verdict = "pass" if samples and features else "fail" if rebuilding else "pending"
+    return {"verdict": verdict, "samples_reused": samples, "features_reused": features,
+            "venv_reused": REUSE_VENV in text, "rebuilding": rebuilding[-3:]}
+
+
+def check() -> dict:
+    """CHECK=1: start training like a real run, stop watching at the first clear answer."""
+    api("POST", "/api/train", {"allow_no_personal": False, "train_microwakeword": True,
+                               "train_openwakeword": False, "train_nanowakeword_cnn": False,
+                               "train_nanowakeword_gru": False})
+    t0, lines, v = time.monotonic(), [], {"verdict": "pending"}
+    while time.monotonic() - t0 < CHECK_MIN * 60:
+        st = api("GET", "/api/train_status", timeout=30).get("training", {})
+        lines = st.get("log_lines") or lines
+        v = check_verdict(lines)
+        if v["verdict"] != "pending":
+            break
+        if not st.get("running") and st.get("exit_code") is not None:
+            v["verdict"] = "fail"
+            v["rebuilding"] = [f"trainer stopped (exit {st['exit_code']}) before the answer"]
+            break
+        report("progress", phase="checking", last_line=(lines[-1] if lines else "")[:200])
+        time.sleep(POLL_S)
+    if v["verdict"] == "pending":
+        v["verdict"] = "unclear"
+    v["minutes"] = round((time.monotonic() - t0) / 60, 1)
+    v["log_tail"] = [l[:200] for l in lines[-40:]]
+    # Can one session train more than once with other settings? (versions per run)
+    code, data = request("GET", TRAINER + "/openapi.json", timeout=30)
+    try:
+        paths = sorted(json.loads(data).get("paths", {})) if code == 200 else []
+    except ValueError:
+        paths = []
+    v["trainer_api"] = [p for p in paths if "train" in p][:40]
+    cur = current_model()
+    v["scorecard"] = scorecard({"current": cur}) if cur else {"error": "current model download failed"}
+    return v
 
 
 def save_cache() -> str:
@@ -906,7 +1062,13 @@ def main() -> None:
             if PREFETCH:
                 report("progress", phase="datasets", last_line="Fetching CHiME-Home (resumable, with retries)")
                 log(f"CHiME-Home: {prefetch_chime()}")
-            report("training_started", restored_cached_clips=restored, run_cache=cached, **data)
+            report("training_started", restored_cached_clips=restored, run_cache=cached, check=CHECK, **data)
+        if CHECK:
+            result = check()
+            result["run_cache"] = cached
+            report("checked", **result)
+            finish(True, f"cache check finished: {result['verdict']}")
+            return
         train()
         result = models()
         model_file = next((f for f in result["files"] if f.endswith(".tflite")), None)
@@ -917,7 +1079,13 @@ def main() -> None:
                 new.write_bytes(blob)
                 report("gating", held_back=len(data["holdout"]))
                 result["gate"] = gate(new, data["holdout"])
+                cur = current_model()
+                result["scorecard"] = scorecard({"new": new, **({"current": cur} if cur else {})})
     except Exception as e:  # noqa: BLE001
+        if CHECK:  # nothing on this pod is worth keeping
+            report("failed", message=f"cache check: {e}"[:500], check=True)
+            finish(True, "cache check failed")
+            return
         mirror_wait()
         save_cache()
         report("failed", message=str(e)[:500])

@@ -36,6 +36,12 @@ class FakeTrainer(BaseHTTPRequestHandler):
         s = self.state
         if self.path == "/api/samples":
             return self._json({"ok": True})
+        if self.path == "/openapi.json":
+            return self._json({"paths": {"/api/train": {}, "/api/train_status": {}, "/api/samples": {}}})
+        if self.path == "/api/train_status" and "check_lines" in s:
+            polls = s["polls"] = s.get("polls", 0) + 1
+            lines = s["check_lines"][:polls]
+            return self._json({"ok": True, "training": {"running": True, "exit_code": None, "log_lines": lines}})
         if self.path == "/api/train_status":
             polls = s["polls"] = s.get("polls", 0) + 1
             lines = ["Augmenting training (generated)"] if polls < 3 else [
@@ -162,7 +168,7 @@ def serve(handler):
     return srv
 
 
-class RunnerTest(unittest.TestCase):
+class RunnerBase(unittest.TestCase):
     def setUp(self):
         FakeTrainer.state = {}
         FakeHA.events = []
@@ -189,6 +195,9 @@ class RunnerTest(unittest.TestCase):
                            text=True, timeout=60)
         return p, [e["event"] for e in FakeHA.events]
 
+
+
+class RunnerTest(RunnerBase):
     def test_happy_path_terminates_after_ack(self):
         p, events = self.run_runner()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -226,10 +235,13 @@ class RunnerTest(unittest.TestCase):
             FakeB2.files["hey-melody/" + str(f.relative_to(src))] = f.read_bytes()
         self.tmp = Path(tempfile.mkdtemp())  # empty DATA_ROOT: everything must come from B2
         b2 = serve(FakeB2)
-        p, events = self.run_runner(B2_KEY_ID="kid", B2_APP_KEY="key",
+        p, events = self.run_runner(B2_KEY_ID="kid", B2_APP_KEY="key", PULSE_S="0",
                                     B2_API=f"http://127.0.0.1:{b2.server_port}")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("downloading_data", events)
+        # long pulls keep HA's quiet backstop fed
+        self.assertTrue(any(e["event"] == "progress" and str(e.get("last_line", "")).startswith("B2 download ")
+                            for e in FakeHA.events))
         self.assertNotIn("waiting_for_data", events)
         self.assertEqual(len(list((self.tmp / "b2").rglob("*.wav"))), len(FakeB2.files))
         started = next(e for e in FakeHA.events if e["event"] == "training_started")
@@ -339,6 +351,91 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("failed", events)
         self.assertNotIn("done", events)
         self.assertEqual(FakeHA.events[-1]["action"], "stop")
+
+
+class CheckTest(RunnerBase):
+    """CHECK=1: the cache check before a paid GPU run (Lana 2026-12-19)."""
+
+    def run_check(self, lines, **extra):
+        FakeTrainer.state["check_lines"] = lines
+        FakeB2.files = {}
+        b2 = serve(FakeB2)
+        model = f"http://127.0.0.1:{self.trainer.server_port}/api/trained_wake_words/hey_melody.tflite"
+        return self.run_runner(CHECK="1", CACHE="1", B2_DS_KEY_ID="kid", B2_DS_APP_KEY="key",
+                               B2_API=f"http://127.0.0.1:{b2.server_port}", CURRENT_MODEL_URL=model,
+                               WORK_DIR=str(self.tmp / "work"), VENV_ROOT=str(self.tmp),
+                               GATE_VENV=str(self.tmp / "gate"), **extra)
+
+    def test_pass_terminates_and_never_uploads_the_cache(self):
+        (self.tmp / "work/wake_word_samples").mkdir(parents=True)
+        (self.tmp / "work/wake_word_samples/0.wav").write_bytes(b"s")  # would be cached by a real run
+        p, events = self.run_check(["Healthy training venv found", "Preparing",
+                                    "Reusing the matching direct-generated TTS corpus (50000/50000)",
+                                    "Augmentation not required", "Step 100"])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("done", events)
+        c = next(e for e in FakeHA.events if e["event"] == "checked")
+        self.assertEqual(c["verdict"], "pass", c)
+        self.assertTrue(c["samples_reused"] and c["features_reused"] and c["venv_reused"])
+        self.assertEqual(c["trainer_api"], ["/api/train", "/api/train_status"])
+        self.assertIn("no test set", c["scorecard"]["error"])
+        self.assertFalse(any(n.startswith("datasets/_cache/") for n in FakeB2.files))
+        last = FakeHA.events[-1]
+        self.assertEqual((last["event"], last["action"]), ("shutting_down", "terminate"))
+        self.assertIn("/api/train", FakeTrainer.state["calls"])
+
+    def test_regenerating_voices_fails_fast(self):
+        p, events = self.run_check(["Preparing", "Generating TTS samples 120/50000"] + ["Generating"] * 50)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        c = next(e for e in FakeHA.events if e["event"] == "checked")
+        self.assertEqual(c["verdict"], "fail")
+        self.assertFalse(c["samples_reused"])
+        self.assertIn("120/50000", c["rebuilding"][0])
+        self.assertEqual(FakeHA.events[-1]["action"], "terminate")
+
+    def test_no_answer_in_time_is_unclear(self):
+        p, events = self.run_check(["Preparing"] * 5, CHECK_MIN=str(0.5 / 60))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        c = next(e for e in FakeHA.events if e["event"] == "checked")
+        self.assertEqual(c["verdict"], "unclear")
+
+
+class DataTest(RunnerBase):
+    def test_room_sound_becomes_negatives_and_test_set_stays_out(self):
+        import wave
+        root = self.tmp / "b2"
+        (root / "noise").mkdir()
+        with wave.open(str(root / "noise" / "lana_room-quiet_20261219.wav"), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+            w.writeframes(b"\x00\x00" * 16000 * 10)  # 10 s -> three 3 s clips, tail dropped
+        (root / "test/positive").mkdir(parents=True)
+        (root / "test/positive/lana_hey-melody_test_01.wav").write_bytes(WAV)
+        p, events = self.run_runner()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        started = next(e for e in FakeHA.events if e["event"] == "training_started")
+        self.assertEqual(started["room_sound_clips"], 3)
+        self.assertEqual(FakeTrainer.state["neg_uploads"], started["negatives"] + 3)
+        self.assertEqual(FakeTrainer.state["pos_uploads"], started["positives"])
+        self.assertFalse(any("test" in h for h in started["holdout"]))
+
+
+class VerdictTest(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, str(HERE))
+        import ww_runner
+        self.v = ww_runner.check_verdict
+
+    def test_reuse_line_with_counts_is_not_rebuilding(self):
+        v = self.v(["Reusing the matching direct-generated TTS corpus (50000/50000)"])
+        self.assertEqual(v["verdict"], "pending")
+        self.assertEqual(v["rebuilding"], [])
+
+    def test_augmenting_with_progress_fails(self):
+        v = self.v(["Reusing the matching direct-generated TTS corpus", "Augmenting 300/50000"])
+        self.assertEqual(v["verdict"], "fail")
+
+    def test_training_steps_mean_features_were_reused(self):
+        self.assertEqual(self.v(["Reusing the matching corpus", "Step 500"])["verdict"], "pass")
 
 
 class FlakyArchive(BaseHTTPRequestHandler):

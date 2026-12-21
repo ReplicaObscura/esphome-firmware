@@ -54,6 +54,19 @@ run cache, so a check can't overwrite it. `CHECK_MIN` (45) caps the wait for an 
 it on the cheapest available GPU (the trainer needs an NVIDIA GPU, and CPU pods can't take the
 template's volume disk).
 
+## Your own audio in a cached run (trainer v39)
+
+Trainer v39 turns personal takes (`/data/personal_samples`) and reviewed negatives (false wakes,
+near misses, room sound) into features only inside its full augmentation step, which the run cache
+skips ("Augmentation not required"). The 2026-12-19 cache check logged "No personal features
+found ... continuing without personal weighting", so a cached retrain would have trained on none of
+Lana's audio. Before training, the runner patches the trainer's `train_wake_word` (`TRAIN_SCRIPT`)
+so the skip branch builds just those two feature sets (the augmenter's generated-samples input points
+at an empty folder). If the script doesn't match v39, the runner refuses to train. While training, or
+in a cache check, a "No personal features found" / "No reviewed negative features found" line for
+audio the runner uploaded fails the run at once (`missing_own_audio`), and a check only passes once the
+trainer says "Found personal features".
+
 ## Scorecard
 
 After a real run the done report carries `scorecard`: `eval_models.py` on `test/` for the new

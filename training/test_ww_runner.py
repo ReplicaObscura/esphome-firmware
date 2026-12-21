@@ -46,6 +46,7 @@ class FakeTrainer(BaseHTTPRequestHandler):
             polls = s["polls"] = s.get("polls", 0) + 1
             lines = ["Augmenting training (generated)"] if polls < 3 else [
                 f"Step {polls * 1000} (nonstreaming): Validation"]
+            lines = s.get("extra_lines", []) + lines
             done = polls >= 6
             if done and s.get("fail"):
                 return self._json({"ok": True, "training": {"running": False, "exit_code": 999,
@@ -345,6 +346,15 @@ class RunnerTest(RunnerBase):
         _, events = self.run_runner()
         self.assertEqual(FakeHA.events[-1]["action"], "stop")
 
+    def test_training_without_her_audio_stops_early(self):
+        FakeTrainer.state["extra_lines"] = ["ℹ️  No reviewed negative features found at /data/work/x/training"]
+        _, events = self.run_runner()
+        self.assertIn("failed", events)
+        self.assertNotIn("done", events)
+        failed = next(e for e in FakeHA.events if e["event"] == "failed")
+        self.assertIn("without your negatives", failed["message"])
+        self.assertEqual(FakeHA.events[-1]["action"], "stop")
+
     def test_trainer_failure_reports_and_stops(self):
         FakeTrainer.state["fail"] = True
         _, events = self.run_runner()
@@ -371,7 +381,9 @@ class CheckTest(RunnerBase):
         (self.tmp / "work/wake_word_samples/0.wav").write_bytes(b"s")  # would be cached by a real run
         p, events = self.run_check(["Healthy training venv found", "Preparing",
                                     "Reusing the matching direct-generated TTS corpus (50000/50000)",
-                                    "Augmentation not required", "Step 100"])
+                                    "Augmentation not required",
+                                    "✅ Found personal features: /data/work/personal_augmented_features/training",
+                                    "Step 100"])
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertNotIn("done", events)
         c = next(e for e in FakeHA.events if e["event"] == "checked")
@@ -392,6 +404,16 @@ class CheckTest(RunnerBase):
         self.assertFalse(c["samples_reused"])
         self.assertIn("120/50000", c["rebuilding"][0])
         self.assertEqual(FakeHA.events[-1]["action"], "terminate")
+
+    def test_cache_without_her_audio_fails(self):
+        p, events = self.run_check(["Healthy training venv found",
+                                    "Reusing the matching direct-generated TTS corpus", "Augmentation not required",
+                                    "ℹ️  No personal features found at /data/work/personal_augmented_features/training"
+                                    " (continuing without personal weighting)", "Step 100"])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        c = next(e for e in FakeHA.events if e["event"] == "checked")
+        self.assertEqual(c["verdict"], "fail")
+        self.assertEqual(c["missing_own_audio"], ["personal takes"])
 
     def test_no_answer_in_time_is_unclear(self):
         p, events = self.run_check(["Preparing"] * 5, CHECK_MIN=str(0.5 / 60))
@@ -417,6 +439,51 @@ class DataTest(RunnerBase):
         self.assertEqual(FakeTrainer.state["neg_uploads"], started["negatives"] + 3)
         self.assertEqual(FakeTrainer.state["pos_uploads"], started["positives"])
         self.assertFalse(any("test" in h for h in started["holdout"]))
+
+
+V39_SKIP = """if ${AUGMENT} ; then
+    python -u "${CLIDIR}/wake_word_sample_augmenter" --data-dir="${DATA_DIR}"
+else
+    echo "Augmentation not required"
+    echo
+fi
+"""
+
+
+class PatchTest(unittest.TestCase):
+    """The train_wake_word patch that keeps Lana's audio in a cached run (2026-12-21)."""
+
+    def setUp(self):
+        sys.path.insert(0, str(HERE))
+        import ww_runner
+        self.r = ww_runner
+        self.script = Path(tempfile.mkdtemp()) / "train_wake_word"
+        self.r.TRAIN_SCRIPT = self.script
+
+    def test_patches_the_skip_branch_once(self):
+        self.script.write_text(V39_SKIP)
+        self.assertEqual(self.r.patch_personal_features(), "patched")
+        text = self.script.read_text()
+        self.assertIn('--input-dir="${DATA_DIR}/work/.ww_runner_no_generated"', text)
+        self.assertIn('rm -rf "${DATA_DIR}/work/personal_augmented_features"', text)
+        # the full-augmentation branch is untouched, and the shell still parses
+        self.assertEqual(text.count("wake_word_sample_augmenter"), 2)
+        subprocess.run(["bash", "-n", str(self.script)], check=True)
+        self.assertEqual(self.r.patch_personal_features(), "already patched")
+
+    def test_unknown_trainer_refuses(self):
+        self.script.write_text("echo something else\n")
+        with self.assertRaises(RuntimeError):
+            self.r.patch_personal_features()
+
+    def test_no_script_is_skipped(self):
+        self.assertTrue(self.r.patch_personal_features().startswith("skipped"))
+
+    def test_missing_own_audio_only_counts_what_was_uploaded(self):
+        lines = ["No personal features found at x", "No reviewed negative features found at y"]
+        self.assertEqual(self.r.missing_own_audio(lines, {"positives": 3, "negatives": 0}), ["personal takes"])
+        self.assertEqual(self.r.missing_own_audio(lines, {"room_sound_clips": 5}), ["negatives"])
+        self.assertEqual(self.r.missing_own_audio(["Found personal features"], {"positives": 3}), [])
 
 
 class VerdictTest(unittest.TestCase):

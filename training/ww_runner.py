@@ -47,6 +47,9 @@ Environment (set in the RunPod template; secrets via RunPod Secrets):
                    set and terminate. Never uploads the run cache. Reports "checked".
   CHECK_MIN        minutes after the train request to reach a verdict, default 45
   EVAL_URL, VAD_URL  eval_models.py and microWakeWord's vad.tflite for the gate and the check
+  TRAIN_SCRIPT     the trainer's train_wake_word (default /root/mww-scripts/train_wake_word).
+                   Patched before training so a cached run still turns Lana's takes and
+                   negatives into features (see patch_personal_features).
   RUNPOD_POD_ID, RUNPOD_API_KEY   set by RunPod in every pod
 
 B2 layout the runner reads (under B2_PREFIX): takes/positive, takes/negative, false-wakes and
@@ -136,6 +139,7 @@ RAW = "https://raw.githubusercontent.com/ReplicaObscura/esphome-firmware/main/"
 EVAL_URL = os.environ.get("EVAL_URL", RAW + "training/eval_models.py")
 VAD_URL = os.environ.get("VAD_URL", "https://raw.githubusercontent.com/esphome/micro-wake-word-models/main/models/v2/vad")
 NOISE_CLIP_S = 3
+TRAIN_SCRIPT = Path(os.environ.get("TRAIN_SCRIPT", "/root/mww-scripts/train_wake_word"))
 STARTED = time.monotonic()
 ACK_TOKEN = secrets.token_urlsafe(24)
 ACKED = threading.Event()
@@ -790,6 +794,53 @@ def load_data() -> dict:
     return counts
 
 
+# Trainer v39 (train_wake_word): personal takes and reviewed negatives only become features inside
+# the full augmentation, which the run cache skips ("Augmentation not required"). The cache check
+# on 2026-12-19 logged "No personal features found ... continuing without personal weighting", so a
+# cached retrain would train without any of Lana's audio. The patch builds just those two feature
+# sets in the skip branch, pointing the augmenter's generated-samples input at an empty folder
+# (it skips a set with no WAVs). Minutes, not hours.
+AUG_SKIP = '    echo "Augmentation not required"\n    echo\n'
+PERSONAL_MARK = "# hey-melody ww_runner: personal features"
+PERSONAL_PATCH = AUG_SKIP + f"""    {PERSONAL_MARK}
+    rm -rf "${{DATA_DIR}}/work/personal_augmented_features" "${{DATA_DIR}}/work/reviewed_negative_features" || :
+    mkdir -p "${{DATA_DIR}}/work/.ww_runner_no_generated" || :
+    python -u "${{CLIDIR}}/wake_word_sample_augmenter" --data-dir="${{DATA_DIR}}" \\
+        --input-dir="${{DATA_DIR}}/work/.ww_runner_no_generated" \\
+        --output-dir="${{DATA_DIR}}/work/.ww_runner_no_generated_augmented" || exit 1
+    echo "Personal and reviewed-negative features built (ww_runner)"
+"""
+# What wake_word_sample_trainer logs when the feature sets are (not) there.
+NO_PERSONAL = "no personal features found"
+NO_NEGATIVES = "no reviewed negative features found"
+FOUND_PERSONAL = "found personal features"
+
+
+def patch_personal_features() -> str:
+    """Makes the trainer build personal and reviewed-negative features even when it reuses the cache."""
+    if not TRAIN_SCRIPT.is_file():
+        return f"skipped: {TRAIN_SCRIPT} not found"
+    text = TRAIN_SCRIPT.read_text()
+    if PERSONAL_MARK in text:
+        return "already patched"
+    if text.count(AUG_SKIP) != 1:
+        raise RuntimeError(f"{TRAIN_SCRIPT.name} doesn't look like trainer v39 (no single "
+                           "'Augmentation not required' branch); not training without Lana's audio")
+    TRAIN_SCRIPT.write_text(text.replace(AUG_SKIP, PERSONAL_PATCH))
+    return "patched"
+
+
+def missing_own_audio(lines: list[str], data: dict) -> list[str]:
+    """The feature sets the trainer said it's training without, when the runner uploaded audio for them."""
+    text = "\n".join(lines).lower()
+    out = []
+    if data.get("positives") and NO_PERSONAL in text:
+        out.append("personal takes")
+    if (data.get("negatives") or data.get("room_sound_clips")) and NO_NEGATIVES in text:
+        out.append("negatives")
+    return out
+
+
 STEP_RE = re.compile(r"Step (\d+)")
 
 
@@ -814,7 +865,7 @@ def phase_of(lines: list[str]) -> tuple[str, int | None]:
     return "preparing", None
 
 
-def train() -> dict:
+def train(data: dict | None = None) -> dict:
     global UPLOADER
     if not ATTACH:
             api("POST", "/api/train", {"allow_no_personal": False, "train_microwakeword": True,
@@ -831,6 +882,10 @@ def train() -> dict:
                 raise RuntimeError(f"trainer exit code {st['exit_code']}: "
                                    + " | ".join(lines[-3:])[:400])
             return st
+        missing = missing_own_audio(lines, data or {})
+        if missing:
+            raise RuntimeError("the trainer is training without your " + " and ".join(missing)
+                               + "; stopped before spending GPU time on it")
         phase, step = phase_of(lines)
         if (UPLOADER is None and DS_KEY_ID and DS_APP_KEY
                 and phase in ("generating", "augmenting", "training", "finishing")):
@@ -995,19 +1050,26 @@ REUSE_VENV = "healthy training venv"
 REBUILD_RE = re.compile(r"(?i)\b(generat\w*|synthesi\w*|augment\w*)\b[^\n]*?\b\d+\s*/\s*\d+")
 
 
-def check_verdict(lines: list[str]) -> dict:
-    """Reads the trainer's log: does it reuse the cached voices and features?"""
+def check_verdict(lines: list[str], data: dict | None = None) -> dict:
+    """Reads the trainer's log: does it reuse the cached voices and features, and still use Lana's audio?"""
     text = "\n".join(lines).lower()
     samples = REUSE_SAMPLES in text
     features = REUSE_FEATURES in text or STEP_RE.search("\n".join(lines)) is not None
     markers = (REUSE_SAMPLES, REUSE_FEATURES, REUSE_VENV)
-    rebuilding = [l for l in lines if REBUILD_RE.search(l) and not any(m in l.lower() for m in markers)]
-    verdict = "pass" if samples and features else "fail" if rebuilding else "pending"
+    # The patch's own augmenting of takes and negatives is expected, not a rebuild.
+    rebuilding = [l for l in lines if REBUILD_RE.search(l) and not any(m in l.lower() for m in markers)
+                  and "(personal" not in l and "(reviewed negatives" not in l]
+    missing = missing_own_audio(lines, data or {})
+    # With takes uploaded, a pass also needs the trainer to say it found their features.
+    own = not (data or {}).get("positives") or FOUND_PERSONAL in text
+    verdict = ("fail" if missing else "pass" if samples and features and own
+               else "fail" if rebuilding else "pending")
     return {"verdict": verdict, "samples_reused": samples, "features_reused": features,
-            "venv_reused": REUSE_VENV in text, "rebuilding": rebuilding[-3:]}
+            "venv_reused": REUSE_VENV in text, "rebuilding": rebuilding[-3:],
+            "missing_own_audio": missing}
 
 
-def check() -> dict:
+def check(data: dict | None = None) -> dict:
     """CHECK=1: start training like a real run, stop watching at the first clear answer."""
     api("POST", "/api/train", {"allow_no_personal": False, "train_microwakeword": True,
                                "train_openwakeword": False, "train_nanowakeword_cnn": False,
@@ -1016,7 +1078,7 @@ def check() -> dict:
     while time.monotonic() - t0 < CHECK_MIN * 60:
         st = api("GET", "/api/train_status", timeout=30).get("training", {})
         lines = st.get("log_lines") or lines
-        v = check_verdict(lines)
+        v = check_verdict(lines, data)
         if v["verdict"] != "pending":
             break
         if not st.get("running") and st.get("exit_code") is not None:
@@ -1079,14 +1141,16 @@ def main() -> None:
             if PREFETCH:
                 report("progress", phase="datasets", last_line="Fetching CHiME-Home (resumable, with retries)")
                 log(f"CHiME-Home: {prefetch_chime()}")
+            data["own_audio_patch"] = patch_personal_features()
+            log(f"own audio patch: {data['own_audio_patch']}")
             report("training_started", restored_cached_clips=restored, run_cache=cached, check=CHECK, **data)
         if CHECK:
-            result = check()
+            result = check(data)
             result["run_cache"] = cached
             report("checked", **result)
             finish(True, f"cache check finished: {result['verdict']}")
             return
-        train()
+        train(data)
         result = models()
         model_file = next((f for f in result["files"] if f.endswith(".tflite")), None)
         if model_file and GATE:

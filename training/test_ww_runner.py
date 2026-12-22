@@ -5,6 +5,7 @@
 
 import hashlib
 import json
+from base64 import b64decode
 import os
 import subprocess
 import sys
@@ -111,6 +112,10 @@ class FakeHA(BaseHTTPRequestHandler):
 
 class FakeB2(BaseHTTPRequestHandler):
     files = {}
+    refuse = ()          # key ids Backblaze says 401 to
+    authorize_fails = 0  # answer this many authorize calls with 503 first
+    list_fails = {}      # prefix -> how many list calls to answer with 503
+    uploads_fail = False
 
     def _json(self, obj, code=200):
         b = json.dumps(obj).encode()
@@ -123,6 +128,12 @@ class FakeB2(BaseHTTPRequestHandler):
         base = f"http://127.0.0.1:{self.server.server_port}"
         if self.path.startswith("/b2api/v3/b2_authorize_account"):
             assert self.headers["Authorization"].startswith("Basic ")
+            if FakeB2.authorize_fails > 0:
+                FakeB2.authorize_fails -= 1
+                return self._json({}, 503)
+            key_id = b64decode(self.headers["Authorization"][6:]).decode().split(":")[0]
+            if key_id in self.refuse:
+                return self._json({"code": "unauthorized"}, 401)
             return self._json({"accountId": "acc", "authorizationToken": "tok", "apiInfo": {
                 "storageApi": {"apiUrl": base, "downloadUrl": base, "bucketId": "bkt"}}})
         if self.path.startswith("/file/wakeword-cache/"):
@@ -148,10 +159,15 @@ class FakeB2(BaseHTTPRequestHandler):
             assert q["fileId"] == "id:" + q["fileName"]
             self.files.pop(q["fileName"], None)
             return self._json({"fileName": q["fileName"]})
+        if self.path.endswith("/b2_get_upload_url") and self.uploads_fail:
+            return self._json({}, 503)
         if self.path.endswith("/b2_get_upload_url"):
             base = f"http://127.0.0.1:{self.server.server_port}"
             return self._json({"uploadUrl": base + "/upload", "authorizationToken": "up-tok"})
         assert q["bucketId"] == "bkt" and q["prefix"] in ("hey-melody/", "datasets/", "datasets/_cache/")
+        if FakeB2.list_fails.get(q["prefix"], 0) > 0:
+            FakeB2.list_fails[q["prefix"]] -= 1
+            return self._json({}, 503)
         names = sorted(n for n in self.files if n.startswith(q["prefix"]))
         start = names.index(q["startFileName"]) if q.get("startFileName") else 0
         page = names[start:start + 500]  # small pages to exercise paging
@@ -174,6 +190,8 @@ class RunnerBase(unittest.TestCase):
         FakeTrainer.state = {}
         FakeHA.events = []
         FakeHA.no_ack = False
+        FakeB2.files, FakeB2.refuse, FakeB2.authorize_fails = {}, (), 0
+        FakeB2.list_fails, FakeB2.uploads_fail = {}, False
         self.trainer, self.ha = serve(FakeTrainer), serve(FakeHA)
         self.tmp = Path(tempfile.mkdtemp())
         root = self.tmp / "b2"
@@ -331,15 +349,70 @@ class RunnerTest(RunnerBase):
         self.assertIn(".venv already cached", done["run_cache"])
 
     def test_failed_cache_upload_keeps_the_disk(self):
-        # B2 unreachable: the model is saved, but the samples exist only on the pod
-        p, events = self.run_runner(B2_DS_KEY_ID="kid", B2_DS_APP_KEY="key", B2_API="http://127.0.0.1:9",
-                                    CACHE="1", WORK_DIR=str(self.tmp / "work"), VENV_ROOT=str(self.tmp))
+        # B2 won't take uploads: the model is saved, but the samples exist only on the pod
+        FakeB2.uploads_fail = True
+        for rel in ("0.wav", ".generation_manifest.json"):
+            (self.tmp / "work/wake_word_samples").mkdir(parents=True, exist_ok=True)
+            (self.tmp / "work/wake_word_samples" / rel).write_bytes(b"x")
+        p, events = self.run_runner(**self.cache_env())
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         done = next(e for e in FakeHA.events if e["event"] == "done")
         self.assertTrue(done["run_cache"].startswith("failed"), done["run_cache"])
         last = FakeHA.events[-1]
         self.assertEqual((last["event"], last["action"]), ("shutting_down", "stop"))
         self.assertIn("cache upload failed", last["reason"])
+
+    def cache_env(self, **extra):
+        b2 = serve(FakeB2)
+        return {"B2_DS_KEY_ID": "cachekid", "B2_DS_APP_KEY": "key", "CACHE": "1",
+                "B2_API": f"http://127.0.0.1:{b2.server_port}", "WORK_DIR": str(self.tmp / "work"),
+                "VENV_ROOT": str(self.tmp), "DATASETS_DIR": str(self.tmp / "ds"), **extra}
+
+    def assert_stopped_before_training(self, p, events, words):
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("training_started", events)
+        self.assertNotIn("/api/train", FakeTrainer.state.get("calls", []))
+        self.assertIn(words, next(e for e in FakeHA.events if e["event"] == "failed")["message"])
+        last = FakeHA.events[-1]
+        self.assertEqual((last["event"], last["action"]), ("shutting_down", "terminate"))
+
+    def keys_reported(self):
+        return next(e["b2_keys"] for e in FakeHA.events if "b2_keys" in e)
+
+    def test_refused_cache_key_stops_before_training(self):
+        FakeB2.refuse = ("cachekid",)
+        p, events = self.run_runner(B2_KEY_ID="datakid", B2_APP_KEY="key", **self.cache_env())
+        self.assert_stopped_before_training(p, events, "refused the key for the saved voices")
+        self.assertEqual(self.keys_reported(), {"data": "ok", "cache": "refused"})
+        self.assertNotIn("downloading_data", events)
+
+    def test_refused_data_key_stops_before_training(self):
+        FakeB2.refuse = ("datakid",)
+        p, events = self.run_runner(B2_KEY_ID="datakid", B2_APP_KEY="key", **self.cache_env())
+        self.assert_stopped_before_training(p, events, "refused the key for the training data")
+        self.assertEqual(self.keys_reported(), {"data": "refused", "cache": "ok"})
+
+    def test_cache_that_cannot_be_restored_stops_before_training(self):
+        p, events = self.run_runner(**self.cache_env(B2_API="http://127.0.0.1:9"))
+        self.assert_stopped_before_training(p, events, "couldn't restore the saved voices")
+        self.assertEqual(self.keys_reported(), {"data": "none", "cache": "unknown"})
+
+    def test_short_outage_is_retried(self):
+        FakeB2.authorize_fails = 1
+        FakeB2.list_fails = {"datasets/_cache/": 2}
+        p, events = self.run_runner(**self.cache_env())
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.keys_reported()["cache"], "unknown")
+        self.assertIn("done", events)
+
+    def test_expected_cache_missing_stops_before_training(self):
+        p, events = self.run_runner(**self.cache_env(EXPECT_CACHE="1"))
+        self.assert_stopped_before_training(p, events, "meant to reuse the saved voices")
+
+    def test_cache_off_on_purpose_ignores_its_key(self):
+        FakeB2.refuse = ("cachekid",)
+        _, events = self.run_runner(**self.cache_env(CACHE="0"))
+        self.assertIn("training_started", events)
 
     def test_no_ack_stops_instead_of_terminating(self):
         FakeHA.no_ack = True

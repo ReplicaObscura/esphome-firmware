@@ -101,6 +101,13 @@ them and makes the features newer than `0.wav`, which is what the trainer checks
 reuses samples when the manifest signature and wav count match, so a phrase or voice-setting change regenerates.
 Your own takes never go in the cache. `CACHE=0` turns it off.
 
+**No cache, no run** (Lana 2026-12-22). Right after boot the runner tests both B2 keys and reports them as `b2_keys`
+(`ok`, `refused`, `unknown` for an outage, `none`); Home Assistant raises or clears a repair per key. A refused key, or
+training data or a cache that still can't be restored after four tries (about 14 minutes), ends the run before training
+and terminates the pod, so a failed restore never turns into the 30-hour version. With `EXPECT_CACHE=1` (Home Assistant
+sets it when the price it showed counted on the cache) an empty or incomplete cache stops the run too. To train without
+the cache on purpose, set `CACHE=0`.
+
 **ATTACH=1** (with the old `RUN_ID`) follows a training that is already running on the pod, e.g. after the first
 runner died: no setup, no new `/api/train`, then the usual model save, cache save and done report.
   - `REC_PORT=8789`
@@ -137,7 +144,8 @@ uses them to stop or terminate its own pod.
    how many "Hey Melody" takes and near-misses wake each model at 0.95 and 0.99.
    Ship it only if the new model wakes on as many "Hey Melody" takes and fewer near-misses.
 
-Failures (bad data, trainer exit code, the 8-hour cap) push to Maintenance and stop the pod.
+Failures (bad data, trainer exit code, the 8-hour cap) push to Maintenance and stop the pod. Failures before training
+terminate it instead, because nothing on the disk is worth keeping.
 
 ## Not verified yet (first run on a cheap CPU pod)
 

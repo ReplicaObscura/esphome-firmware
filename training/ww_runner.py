@@ -38,6 +38,13 @@ Environment (set in the RunPod template; secrets via RunPod Secrets):
                    runner downloads B2_BUCKET/B2_PREFIX into DATA_ROOT itself;
                    without them it waits for a manual Cloud Sync copy.
   B2_BUCKET        default wakeword-cache;  B2_PREFIX  default hey-melody/
+  B2_DS_KEY_ID, B2_DS_APP_KEY   read-write Backblaze key for the run cache and noise sets.
+                   Both keys are tested at boot. A refused key, or a run cache that can't be
+                   restored after retries, ends the run before training and terminates the pod
+                   (Lana 2026-12-22: never the 30-hour version because a restore failed).
+                   CACHE=0 is how to train without the cache on purpose.
+  EXPECT_CACHE     1 = the run was priced on cached voices (Home Assistant sets it): also stop
+                   when the cache is empty or incomplete
   GATE             0 = skip the held-back comparison
   CURRENT_MODEL_URL  model the new one is compared with in the gate (default:
                    devices/wake_words/hey_melody.tflite on esphome-firmware main)
@@ -123,6 +130,8 @@ DS_UPLOAD_WAIT_MIN = float(os.environ.get("DS_UPLOAD_WAIT_MIN", "90"))
 # newer than wake_word_samples/0.wav (skips 1.5-4 h of augmentation).
 CACHE = os.environ.get("CACHE", "1") != "0"
 CACHE_PREFIX = DS_PREFIX + "_cache/"
+EXPECT_CACHE = os.environ.get("EXPECT_CACHE", "") == "1"
+B2_RETRY_WAITS = (60, 180, 600)  # seconds between tries of a whole B2 pull; finished files are kept
 WORK_DIR = Path(os.environ.get("WORK_DIR", "/data/work"))
 VENV_ROOT = Path(os.environ.get("VENV_ROOT", "/data"))
 CACHE_VENVS = [d for d in os.environ.get("CACHE_VENVS", ".venv,.recorder-venv").split(",") if d]
@@ -374,10 +383,20 @@ def wait_for_data() -> None:
     raise RuntimeError(f"no training data in {DATA_ROOT}/takes/positive after {WAIT_DATA_MIN:.0f} min")
 
 
+class SetupFailed(RuntimeError):
+    """The run ended before training: nothing on this pod is worth keeping."""
+
+
+class KeyRefused(RuntimeError):
+    """Backblaze answered and said no to the key itself (not an outage)."""
+
+
 def b2_session(key_id: str, app_key: str) -> dict:
     basic = b64encode(f"{key_id}:{app_key}".encode()).decode()
     code, body = request("GET", f"{B2_API}/b2api/v3/b2_authorize_account",
                          headers={"Authorization": f"Basic {basic}"}, timeout=30)
+    if code == 401:
+        raise KeyRefused("Backblaze refused the key (401)")
     if code != 200:
         raise RuntimeError(f"B2 authorize failed ({code})")
     auth = json.loads(body)
@@ -448,7 +467,10 @@ def b2_fetch_all(sess: dict, names: list[tuple[str, int]], prefix: str, dest: Pa
         dst.parent.mkdir(parents=True, exist_ok=True)
         url = f"{dl_url}/file/{B2_BUCKET}/" + urllib.parse.quote(name)
         for attempt in range(4):
-            code, data = request("GET", url, headers={"Authorization": token}, timeout=120)
+            try:
+                code, data = request("GET", url, headers={"Authorization": token}, timeout=120)
+            except (OSError, http.client.HTTPException) as e:  # one dropped connection isn't fatal
+                code, data = type(e).__name__, b""
             if code == 200:
                 tmp = dst.with_suffix(dst.suffix + ".part")
                 tmp.write_bytes(data)
@@ -469,8 +491,54 @@ def b2_download() -> int:
     report("downloading_data", files=len(names))
     got = b2_fetch_all(sess, names, B2_PREFIX, DATA_ROOT)
     if len(wavs(DATA_ROOT / "takes/positive")) < 10:
-        raise RuntimeError(f"B2 {B2_BUCKET}/{B2_PREFIX}takes/positive has fewer than 10 takes")
+        raise SetupFailed(f"B2 {B2_BUCKET}/{B2_PREFIX}takes/positive has fewer than 10 takes")
     return got
+
+
+def check_keys() -> None:
+    """Test both Backblaze keys before anything slow. Home Assistant raises or clears a repair per
+    key from b2_keys. Only a refusal ends the run; an outage is left to the pulls, which retry."""
+    keys = {}
+    for name, key_id, app_key in (("data", B2_KEY_ID, B2_APP_KEY), ("cache", DS_KEY_ID, DS_APP_KEY)):
+        if not (key_id and app_key):
+            keys[name] = "none"
+            continue
+        try:
+            b2_session(key_id, app_key)
+            keys[name] = "ok"
+        except KeyRefused:
+            keys[name] = "refused"
+        except Exception as e:  # noqa: BLE001
+            log(f"B2 {name} key: no answer ({e})")
+            keys[name] = "unknown"
+    report("progress", phase="datasets", last_line="Checked the Backblaze keys", b2_keys=keys)
+    what = [label for name, label in (("data", "training data"), ("cache", "saved voices"))
+            if keys[name] == "refused" and (name == "data" or CACHE)]
+    if what:
+        raise SetupFailed(f"Backblaze refused the key for the {' and the key for the '.join(what)}, "
+                          "so I stopped before training")
+
+
+def b2_retry(what: str, pull):
+    """Run a whole B2 pull, trying again after a wait; SetupFailed when it can't be done."""
+    for wait in (*B2_RETRY_WAITS, None):
+        try:
+            return pull()
+        except SetupFailed:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log(f"{what}: {e}")
+            if wait is None or isinstance(e, KeyRefused):
+                raise SetupFailed(f"I couldn't restore the {what} from Backblaze ({str(e)[:200]}), "
+                                  "so I stopped before training") from e
+            report("progress", phase="datasets", last_line=f"Restoring the {what} failed, trying again in {wait} s")
+            time.sleep(wait)
+
+
+def voices_ready() -> bool:
+    """The generated samples and their features are on disk, finished."""
+    return ((WORK_DIR / "wake_word_samples" / ".generation_manifest.json").is_file()
+            and (WORK_DIR / "wake_word_samples_augmented" / ".augmentation_version").is_file())
 
 
 def mirror_files() -> dict[str, Path]:
@@ -695,7 +763,11 @@ def cache_pull() -> str:
     for v in sorted(venvs):
         tar = stage / "venv" / f"{v}.tar"
         if tar.is_file():
-            subprocess.run(["tar", "-xf", str(tar), "-C", str(VENV_ROOT)], check=True, timeout=7200)
+            try:
+                subprocess.run(["tar", "-xf", str(tar), "-C", str(VENV_ROOT)], check=True, timeout=7200)
+            except Exception:
+                shutil.rmtree(VENV_ROOT / v, ignore_errors=True)  # half a venv would look restored on a retry
+                raise
             tar.unlink()
             notes.append(v)
     restored = 0
@@ -1117,6 +1189,8 @@ def main() -> None:
     start_ack_server()
     report("booted", trainer_url=proxy_url(8789), dry_run=DRY_RUN)
     try:
+        if not ATTACH:
+            check_keys()
         wait_for_trainer()
         if ATTACH:
             data = load_data()
@@ -1124,14 +1198,14 @@ def main() -> None:
             report("progress", phase="attached", last_line="Following the training that's already running")
         else:
             if B2_KEY_ID and B2_APP_KEY:
-                b2_download()
+                b2_retry("training data", b2_download)
             else:
                 wait_for_data()
-            try:
-                cached = cache_pull()
-            except Exception as e:  # noqa: BLE001  a cold start still works, just slower
-                cached = f"failed: {e}"[:300]
+            cached = b2_retry("saved voices", cache_pull)
             log(f"run cache: {cached}")
+            if EXPECT_CACHE and not voices_ready():
+                raise SetupFailed(f"this run was meant to reuse the saved voices, but they aren't there (cache: {cached}), "
+                                  "so I stopped before training")
             restored = restore_cache()
             data = load_data()
             try:
@@ -1143,7 +1217,8 @@ def main() -> None:
                 log(f"CHiME-Home: {prefetch_chime()}")
             data["own_audio_patch"] = patch_personal_features()
             log(f"own audio patch: {data['own_audio_patch']}")
-            report("training_started", restored_cached_clips=restored, run_cache=cached, check=CHECK, **data)
+            report("training_started", restored_cached_clips=restored, run_cache=cached,
+                   voices_ready=voices_ready(), check=CHECK, **data)
         if CHECK:
             result = check(data)
             result["run_cache"] = cached
@@ -1166,6 +1241,10 @@ def main() -> None:
         if CHECK:  # nothing on this pod is worth keeping
             report("failed", message=f"cache check: {e}"[:500], check=True)
             finish(True, "cache check failed")
+            return
+        if isinstance(e, SetupFailed):  # before training: nothing to save, so don't pay for the disk
+            report("failed", message=str(e)[:500])
+            finish(True, "stopped before training")
             return
         mirror_wait()
         save_cache()

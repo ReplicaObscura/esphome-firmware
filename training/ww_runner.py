@@ -1044,6 +1044,21 @@ def current_model() -> Path | None:
     return cur
 
 
+def new_manifest(new: Path, files: dict) -> None:
+    """Put the trainer's ESPHome manifest next to the new model, so the scorecard uses the
+    cutoff it ships with. Without it eval_models falls back to 0.97 while the shipped json
+    says 0.99 (run 20261228-065740 was scored looser than it shipped)."""
+    for name in (f for f in files if f.endswith(".json")):
+        code, spec = request("GET", TRAINER + "/api/trained_wake_words/" + name, timeout=60)
+        try:
+            if code == 200 and "probability_cutoff" in json.loads(spec).get("micro", {}):
+                new.with_suffix(".json").write_bytes(spec)
+                return
+        except (ValueError, AttributeError):
+            continue
+    log("no manifest with a cutoff for the new model; the scorecard uses eval_models' default")
+
+
 def eval_tools() -> tuple[Path, Path | None]:
     """eval_models.py (next to this file in tests, else from EVAL_URL) and the VAD model."""
     GATE_VENV.mkdir(parents=True, exist_ok=True)
@@ -1257,6 +1272,7 @@ def main() -> None:
             code, blob = request("GET", TRAINER + "/api/trained_wake_words/" + model_file, timeout=60)
             if code == 200:
                 new.write_bytes(blob)
+                new_manifest(new, result["files"])
                 report("gating", held_back=len(data["holdout"]))
                 result["gate"] = gate(new, data["holdout"])
                 cur = current_model()

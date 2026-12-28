@@ -3,6 +3,9 @@ name: Firmware
 # Builds each devices/*.yaml and publishes it to GitHub Pages as an
 # ESPHome update feed: https://replicaobscura.github.io/esphome-firmware/<file>/manifest.json
 # Runs when a device file changes, daily to pick up new vendor releases, or by hand.
+# The daily run also retries a build that never got published: the feed's source.txt
+# says which commit it was built from. So a broken build fails every day until it's
+# fixed, and Home Assistant alerts on it (home-assistant-config packages/firmware_builds.yaml).
 
 on:
   push:
@@ -30,12 +33,17 @@ jobs:
       sha: ${{ steps.commit.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # to compare with the commit the feed was built from
       - name: Bump vendor tags
         id: bump
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           changed=$(python3 .github/scripts/bump_vendor.py)
+          if [ "${{ github.event_name }}" = "schedule" ] && [ -z "$changed" ]; then
+            changed=$(.github/scripts/unpublished.sh)
+          fi
           if [ -n "$changed" ] || [ "${{ github.event_name }}" != "schedule" ]; then
             echo build=true >> "$GITHUB_OUTPUT"
           else
@@ -119,7 +127,7 @@ jobs:
 
   publish:
     name: Publish to Pages
-    needs: build
+    needs: [vendor, build]
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -130,7 +138,11 @@ jobs:
           pattern: site-*
           merge-multiple: true
           path: site
-      - run: touch site/.nojekyll && find site -type f
+      - name: Finish the site
+        run: |
+          touch site/.nojekyll
+          echo "${{ needs.vendor.outputs.sha }}" > site/source.txt
+          find site -type f
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

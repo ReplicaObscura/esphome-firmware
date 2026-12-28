@@ -63,12 +63,15 @@ switch:
       - lambda: id(update_http_request).set_source_url("${feed_manifest}");
       - component.update: update_http_request
 
-# Our own "Hey Melody" wake word (microWakeWord, v2 retrained 2026-12-15 on
-# Lana's recordings + near-miss negatives + synthetic voices). Added next to the vendor models, so
+# Our own "Hey Melody" wake word (microWakeWord, trained on Lana's recordings,
+# near-miss negatives and synthetic voices). Added next to the vendor models, so
 # Okay Nabu etc. stay available; pick the active one in Home Assistant
 # (device page > Wake word). Model files live in devices/wake_words/.
 # NOTE: the build version only hashes this file, so when the model files
-# change, touch something here (e.g. the date above) to get an update offer.
+# change, touch something here to get an update offer. Home Assistant's ship
+# step does that by rewriting the wake-word-model line below. That line is also
+# where OUR model number (v4, v5...) lives. "version" in hey_melody.json is
+# ESPHome's manifest format and must stay 2, or the build fails.
 # wake-word-model: fcef90b5 v4 (training run 20261228-065740, shipped 2026-12-28)
 micro_wake_word:
   models:

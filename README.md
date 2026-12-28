@@ -9,7 +9,13 @@ it with one tap, like the stock firmware.
   package pinned to a release tag, then adds our changes. No secrets: Wi-Fi
   comes from Improv and Home Assistant sets the API key.
 - Daily, `.github/scripts/bump_vendor.py` moves the tag to the vendor's
-  latest release; a change rebuilds and publishes.
+  latest release; a change rebuilds and publishes. It also retries when the last
+  build never got published (the feed's `source.txt` says which commit it holds).
+- One failed device stops the publish for all of them, since Pages replaces the
+  whole site at once. Home Assistant alerts Lana when a run fails.
+- `devices/wake_words/hey_melody.json`: `version` is ESPHome's manifest format and
+  stays 2. The model's own number is on the `# wake-word-model:` line in
+  `devices/voice-pe.yaml`, written by Home Assistant when a model ships.
 - Feed: `https://replicaobscura.github.io/esphome-firmware/<name>/manifest.json`
 - Version: `<vendor tag>-<hash of the device file>`.
 - Rollback: turn on the device's hidden "Stock firmware updates" switch;

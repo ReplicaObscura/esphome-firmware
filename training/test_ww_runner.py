@@ -575,6 +575,34 @@ class PatchTest(unittest.TestCase):
         self.assertEqual(self.r.missing_own_audio(["Found personal features"], {"positives": 3}), [])
 
 
+class NewManifestTest(unittest.TestCase):
+    """The scorecard scores the new model at the cutoff it ships with (2026-12-28)."""
+
+    def setUp(self):
+        sys.path.insert(0, str(HERE))
+        import ww_runner
+        self.r = ww_runner
+        self.new = Path(tempfile.mkdtemp()) / "new_x.tflite"
+        self.new.write_bytes(b"model")
+        self.answers = {
+            "hey_melody.wake-bundle.json": json.dumps({"frontend": {}}).encode(),
+            "hey_melody.esphome.json": json.dumps({"micro": {"probability_cutoff": 0.99}}).encode(),
+        }
+        real = self.r.request
+        self.addCleanup(setattr, self.r, "request", real)
+        self.r.request = lambda m, url, *a, **k: (200, self.answers[url.rsplit("/", 1)[1]])
+
+    def test_picks_the_json_with_a_cutoff(self):
+        self.r.new_manifest(self.new, {"hey_melody.tflite": {}, "hey_melody.wake-bundle.json": {},
+                                       "hey_melody.esphome.json": {}})
+        spec = json.loads(self.new.with_suffix(".json").read_text())
+        self.assertEqual(spec["micro"]["probability_cutoff"], 0.99)
+
+    def test_no_manifest_leaves_the_default(self):
+        self.r.new_manifest(self.new, {"hey_melody.wake-bundle.json": {}})
+        self.assertFalse(self.new.with_suffix(".json").exists())
+
+
 class VerdictTest(unittest.TestCase):
     def setUp(self):
         sys.path.insert(0, str(HERE))

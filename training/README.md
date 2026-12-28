@@ -135,8 +135,10 @@ uses them to stop or terminate its own pod.
 3. (gone: the B2 download replaces the manual copy)
 4. Training starts on its own once the data is there. Progress shows in `sensor.wake_word_training`.
 5. On "done", HA saves the files to `/config/wake_word/runs/<run_id>/`, queues a commit,
-   confirms to the pod, and the pod terminates. Without a confirmation within 2 hours
-   the pod stops instead (keeps its disk; terminate it by hand after saving the files).
+   confirms to the pod, and the pod terminates. Until it's confirmed the pod resends
+   "done" every 10 minutes (`DONE_RESEND_MIN`), so HA being down or restarting when the
+   run ends only delays the save; HA skips a run it already saved and just confirms
+   again. Without a confirmation within 2 hours the pod stops instead (keeps its disk; terminate it by hand after saving the files).
    It also only stops when the B2 run-cache upload failed (`run_cache` starts with
    "failed"), so the generated samples survive for a retry.
 6. The runner scores the held-back takes with the new model and the current one

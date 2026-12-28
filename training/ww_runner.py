@@ -32,6 +32,8 @@ Environment (set in the RunPod template; secrets via RunPod Secrets):
                    (after the first runner died): no setup, no new /api/train.
                    Pass the old RUN_ID to keep Home Assistant on the same run.
   ACK_WAIT_MIN     minutes to wait for Home Assistant's confirmation, default 120
+  DONE_RESEND_MIN  resend "done" this often while unconfirmed, default 10, so an HA
+                   restart near the end only delays the save (0 = send it once)
   HOLDOUT_EVERY    hold back 1 in N real takes for the gate, default 4 (0 = none)
   DRY_RUN          1 = never stop or terminate the pod (for tests)
   B2_KEY_ID, B2_APP_KEY   read-only Backblaze key (RunPod secrets). When set, the
@@ -95,6 +97,7 @@ SAMPLES_DIR = Path(os.environ.get("SAMPLES_DIR", "/data/work/wake_word_samples")
 ACK_PORT = int(os.environ.get("ACK_PORT", "8790"))
 MAX_HOURS = float(os.environ.get("MAX_HOURS", "14"))
 ACK_WAIT_MIN = float(os.environ.get("ACK_WAIT_MIN", "120"))
+DONE_RESEND_MIN = float(os.environ.get("DONE_RESEND_MIN", "10"))
 HOLDOUT_EVERY = int(os.environ.get("HOLDOUT_EVERY", "4"))
 DRY_RUN = os.environ.get("DRY_RUN", "") == "1"
 POD_ID = os.environ.get("RUNPOD_POD_ID", "")
@@ -1175,6 +1178,27 @@ def check(data: dict | None = None) -> dict:
     return v
 
 
+def wait_for_ack(result: dict) -> bool:
+    """Report "done" and wait for Home Assistant to confirm it saved the model.
+
+    Resends "done" every DONE_RESEND_MIN while unconfirmed, so HA being down or
+    restarting when the run ends only delays the save (HA skips a run it already
+    saved and just confirms again). Gives up after ACK_WAIT_MIN."""
+    deadline = time.monotonic() + ACK_WAIT_MIN * 60
+    sends = 0
+    while True:
+        report("done", ack_url=proxy_url(ACK_PORT) + "/ack", ack_token=ACK_TOKEN,
+               resend=sends, **result)
+        sends += 1
+        left = deadline - time.monotonic()
+        step = min(left, DONE_RESEND_MIN * 60) if DONE_RESEND_MIN > 0 else left
+        if ACKED.wait(max(step, 0)):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        log(f"no confirmation yet, resending done ({sends})")
+
+
 def save_cache() -> str:
     report("progress", phase="finishing", last_line="Saving samples and trainer setup to B2 for next time")
     try:
@@ -1256,8 +1280,7 @@ def main() -> None:
         result["dataset_mirror"] = mirror
     result["run_cache"] = save_cache()
     cache_failed = result["run_cache"].startswith("failed")
-    report("done", ack_url=proxy_url(ACK_PORT) + "/ack", ack_token=ACK_TOKEN, **result)
-    if ACKED.wait(ACK_WAIT_MIN * 60):
+    if wait_for_ack(result):
         if cache_failed:
             # The model is safe, but the samples only live on this disk: stop, don't delete.
             finish(False, "model saved by Home Assistant, but the B2 run cache upload failed; "

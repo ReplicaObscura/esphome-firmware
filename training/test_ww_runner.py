@@ -94,6 +94,11 @@ class FakeHA(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         n = int(self.headers.get("Content-Length", 0))
         ev = json.loads(self.rfile.read(n))
+        if ev["event"] == "done" and FakeHA.miss_done > 0:  # HA down or restarting
+            FakeHA.miss_done -= 1
+            self.send_response(503)
+            self.end_headers()
+            return
         self.events.append(ev)
         self.send_response(200)
         self.end_headers()
@@ -105,6 +110,7 @@ class FakeHA(BaseHTTPRequestHandler):
             threading.Timer(0.3, ack).start()
 
     no_ack = False
+    miss_done = 0  # answer this many "done" posts with 503
 
     def log_message(self, *a):
         pass
@@ -189,7 +195,7 @@ class RunnerBase(unittest.TestCase):
     def setUp(self):
         FakeTrainer.state = {}
         FakeHA.events = []
-        FakeHA.no_ack = False
+        FakeHA.no_ack, FakeHA.miss_done = False, 0
         FakeB2.files, FakeB2.refuse, FakeB2.authorize_fails = {}, (), 0
         FakeB2.list_fails, FakeB2.uploads_fail = {}, False
         self.trainer, self.ha = serve(FakeTrainer), serve(FakeHA)
@@ -416,8 +422,18 @@ class RunnerTest(RunnerBase):
 
     def test_no_ack_stops_instead_of_terminating(self):
         FakeHA.no_ack = True
-        _, events = self.run_runner()
+        _, events = self.run_runner(DONE_RESEND_MIN="0.01")
         self.assertEqual(FakeHA.events[-1]["action"], "stop")
+        self.assertGreater(events.count("done"), 1)  # kept asking until ACK_WAIT_MIN
+
+    def test_ha_down_at_the_end_gets_done_again(self):
+        FakeHA.miss_done = 3  # every retry of the first "done" fails, as in an HA restart
+        p, events = self.run_runner(DONE_RESEND_MIN="0.01")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        done = [e for e in FakeHA.events if e["event"] == "done"]
+        self.assertEqual(len(done), 1)
+        self.assertGreaterEqual(done[0]["resend"], 1)
+        self.assertEqual(FakeHA.events[-1]["action"], "terminate")
 
     def test_training_without_her_audio_stops_early(self):
         FakeTrainer.state["extra_lines"] = ["ℹ️  No reviewed negative features found at /data/work/x/training"]

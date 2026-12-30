@@ -111,15 +111,64 @@ micro_wake_word:
   models:
     - model: wake_words/hey_melody.json
       id: hey_melody
+  # Runs right after the maker's own actions have started listening
+  on_wake_word_detected:
+    - lambda: id(woken_at) = millis();
+
+# Home Assistant listens for 15 seconds before it gives up on silence, and that
+# can't be set there. After a false wake that's a long time, so stop sooner when
+# nobody has started talking: 5 seconds after the wake word. After a question
+# from Melody (or the button) 10, because an answer may take some thought.
+globals:
+  - id: woken_at
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+
+voice_assistant:
+  on_listening:
+    - script.execute: stop_when_nobody_talks
+
+script:
+  - id: stop_when_nobody_talks
+    mode: restart
+    then:
+      - delay: !lambda 'return id(woken_at) != 0 && millis() - id(woken_at) < 3000 ? 5000 : 10000;'
+      - if:
+          condition:
+            and:
+              - voice_assistant.is_running:
+              # Changes as soon as Home Assistant hears speech
+              - lambda: return id(voice_assistant_phase) == ${voice_assist_waiting_for_command_phase_id};
+          then:
+            - logger.log: "Nobody is talking, so no longer listening"
+            - voice_assistant.stop:
+            # Home Assistant answers with the end of the run, which resets the lights and the music. In case it doesn't:
+            - delay: 2s
+            - if:
+                condition:
+                  and:
+                    - not:
+                        voice_assistant.is_running:
+                    - lambda: return id(voice_assistant_phase) == ${voice_assist_waiting_for_command_phase_id};
+                then:
+                  - lambda: id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
+                  - script.execute: control_leds
+                  - mixer_speaker.apply_ducking:
+                      id: media_mixing_input
+                      decibel_reduction: 0
+                      duration: 1.0s
 
 select:
   # The maker's sensitivity select sets cutoffs per built-in model; add ours.
-  # Same values as the Voice PE.
+  # Moderately and Very are the Voice PE's values. Slightly is 0.97 here instead
+  # of 0.99, which missed 4 of 11 test takes: a step down for a speaker that wakes
+  # up too easily.
   - id: !extend mww_sensitivity_select
     on_value:
       - lambda: |-
           if (x == "Slightly sensitive") {
-            id(hey_melody).set_probability_cutoff(253);  // 0.99
+            id(hey_melody).set_probability_cutoff(247);  // 0.97
           } else if (x == "Moderately sensitive") {
             id(hey_melody).set_probability_cutoff(242);  // 0.95
           } else if (x == "Very sensitive") {

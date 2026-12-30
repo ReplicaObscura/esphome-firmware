@@ -16,6 +16,8 @@ substitutions:
   vendor_manifest: https://raw.githubusercontent.com/FutureProofHomes/Documentation/refs/heads/main/manifest.json
   # The maker's components, from the same release as the packages below.
   ext_comp_repo_ref: v0.3.0
+  # A second of silence, played after an answer that went to a pair.
+  silence_url: http://homeassistant:8123/local/chimes/lead/silence.mp3
 
 packages:
   # From the maker's config/satellite1.yaml, which can't be used as a remote
@@ -88,6 +90,15 @@ update:
     update_interval: never
 
 switch:
+  # Set by Home Assistant, see "Answers on a stereo pair" below. Off after a
+  # restart, so this speaker answers by itself until Home Assistant says otherwise.
+  - platform: template
+    id: pair_answers
+    name: Answers on the pair
+    icon: mdi:speaker-multiple
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
   # Rollback: on = the update entity offers the maker's firmware instead of ours.
   - platform: template
     id: vendor_firmware
@@ -114,6 +125,15 @@ micro_wake_word:
   # Runs right after the maker's own actions have started listening
   on_wake_word_detected:
     - lambda: id(woken_at) = millis();
+    # "Hey Melody" or "stop" during an answer on the pair: this speaker only
+    # stopped its own silent copy, so Home Assistant has to stop the pair.
+    - if:
+        condition:
+          lambda: return id(answer_on_pair);
+        then:
+          - homeassistant.event:
+              event: esphome.satellite_answer_stop
+          - lambda: id(answer_on_pair) = false;
 
 # Home Assistant listens for 15 seconds before it gives up on silence, and that
 # can't be set there. After a false wake that's a long time, so stop sooner when
@@ -124,12 +144,174 @@ globals:
     type: uint32_t
     restore_value: no
     initial_value: '0'
+  # This speaker's answer was handed to the pair, and still plays there.
+  - id: answer_on_pair
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # Who decides how loud the music is here: 0 = the maker's own rules, 1 = Home
+  # Assistant wants it down, 2 = up, 3 = silent.
+  - id: music_override
+    type: int
+    restore_value: no
+    initial_value: '0'
 
+# Answers on a stereo pair (docs/voice-satellites.md in home-assistant-config).
+# Each speaker plays its own answers, and only Music Assistant can play on two in
+# step. So with "Answers on the pair" on, the speaker sends the answer's address
+# to Home Assistant, which plays it on the pair, and plays it itself too, but
+# silently: the maker's lights, "stop" and follow-up questions all wait for that
+# copy to end. The switch belongs to Home Assistant, which turns it off when the
+# pair can't play, and this speaker then answers by itself again.
 voice_assistant:
+  on_start:
+    - lambda: |-
+        id(answer_on_pair) = false;
+        id(music_override) = 0;
   on_listening:
     - script.execute: stop_when_nobody_talks
+  on_intent_progress:
+    - if:
+        condition:
+          # The address of an answer that is still being made
+          lambda: return !x.empty();
+        then:
+          - script.execute:
+              id: answer_on_the_pair
+              url: !lambda return x;
+  on_tts_end:
+    - script.execute:
+        id: answer_on_the_pair
+        url: !lambda return x;
+
+media_player:
+  - id: !extend external_media_player
+    # After the maker's own actions, which turn the music down for every
+    # announcement and up again on every change.
+    on_announcement:
+      - script.execute: apply_music_override
+    on_state:
+      - script.execute: apply_music_override
+
+api:
+  actions:
+    # The pair's answer reaches this speaker as music, so the music has to be up
+    # for it, on both speakers. down is for the one that isn't listening.
+    - action: music_down
+      then:
+        - lambda: id(music_override) = 1;
+        - script.execute: apply_music_override
+        - script.execute: end_music_override
+    - action: music_up
+      then:
+        - lambda: id(music_override) = 2;
+        - script.execute: apply_music_override
+        - script.execute: end_music_override
+    # For "stop" during an answer: Music Assistant can't stop an announcement.
+    - action: music_silent
+      then:
+        - lambda: id(music_override) = 3;
+        - script.execute: apply_music_override
+        - script.execute: end_music_override
 
 script:
+  - id: apply_music_override
+    then:
+      - if:
+          condition:
+            lambda: return id(music_override) == 1;
+          then:
+            - mixer_speaker.apply_ducking:
+                id: media_mixing_input
+                decibel_reduction: 20
+                duration: 0.0s
+      - if:
+          condition:
+            lambda: return id(music_override) == 2;
+          then:
+            - mixer_speaker.apply_ducking:
+                id: media_mixing_input
+                decibel_reduction: 0
+                duration: 0.0s
+      - if:
+          condition:
+            lambda: return id(music_override) == 3;
+          then:
+            - mixer_speaker.apply_ducking:
+                id: media_mixing_input
+                decibel_reduction: 50
+                duration: 0.0s
+
+  # In case Home Assistant never says that it's over
+  - id: end_music_override
+    mode: restart
+    then:
+      - delay: 90s
+      - if:
+          condition:
+            lambda: return id(music_override) == 1 || id(music_override) == 3;
+          then:
+            - mixer_speaker.apply_ducking:
+                id: media_mixing_input
+                decibel_reduction: 0
+                duration: 1.0s
+      - lambda: id(music_override) = 0;
+
+  - id: answer_on_the_pair
+    mode: single
+    parameters:
+      url: string
+    then:
+      - if:
+          condition:
+            and:
+              - switch.is_on: pair_answers
+              - lambda: return !id(answer_on_pair);
+          then:
+            - lambda: id(answer_on_pair) = true;
+            - mixer_speaker.apply_ducking:
+                id: announcement_mixing_input
+                decibel_reduction: 50
+                duration: 0.0s
+            - homeassistant.event:
+                event: esphome.satellite_answer
+                data:
+                  url: !lambda return url;
+            - script.execute: end_answer_on_the_pair
+
+  - id: end_answer_on_the_pair
+    mode: restart
+    then:
+      - wait_until:
+          condition:
+            media_player.is_announcing: external_media_player
+          timeout: 20s
+      # The pair starts about a second later than this speaker's silent copy.
+      # So make the copy longer, or the microphone opens for a follow-up
+      # question while she's still talking.
+      - if:
+          condition:
+            media_player.is_announcing: external_media_player
+          then:
+            - lambda: |-
+                id(external_media_player)
+                    .make_call()
+                    .set_command(media_player::MEDIA_PLAYER_COMMAND_ENQUEUE)
+                    .set_media_url("${silence_url}")
+                    .set_announcement(true)
+                    .perform();
+      - wait_until:
+          condition:
+            not:
+              media_player.is_announcing: external_media_player
+          timeout: 5min
+      - mixer_speaker.apply_ducking:
+          id: announcement_mixing_input
+          decibel_reduction: 0
+          duration: 0.0s
+      - delay: 1s
+      - lambda: id(answer_on_pair) = false;
+
   - id: stop_when_nobody_talks
     mode: restart
     then:

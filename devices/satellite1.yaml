@@ -294,8 +294,7 @@ script:
             media_player.is_announcing: external_media_player
           then:
             - lambda: |-
-                id(external_media_player)
-                    .make_call()
+                id(external_media_player).make_call()
                     .set_command(media_player::MEDIA_PLAYER_COMMAND_ENQUEUE)
                     .set_media_url("${silence_url}")
                     .set_announcement(true)

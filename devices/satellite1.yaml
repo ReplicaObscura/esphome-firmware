@@ -1,0 +1,101 @@
+# FutureProofHomes Satellite1.1 speakers (all of them run this one build): the
+# maker's firmware plus our own changes. Built by .github/workflows/firmware.yml
+# and published to GitHub Pages; each speaker's own update entity installs it.
+#
+# No secrets in here on purpose: Wi-Fi comes from Improv (kept on the device),
+# and Home Assistant sets the API encryption key.
+#
+# The maker's release only builds with the ESPHome version it was made for (it
+# replaces some of ESPHome's audio components), so this device doesn't follow
+# .github/esphome-version. bump_vendor.py reads it from the maker's
+# requirements.txt when the release tag moves.
+# esphome-version: 2026.10.2
+
+substitutions:
+  feed_manifest: https://replicaobscura.github.io/esphome-firmware/satellite1/manifest.json
+  vendor_manifest: https://raw.githubusercontent.com/FutureProofHomes/Documentation/refs/heads/main/manifest.json
+  # The maker's components, from the same release as the packages below.
+  ext_comp_repo_ref: v0.3.0
+
+packages:
+  # From the maker's config/satellite1.yaml, which can't be used as a remote
+  # package (it loads its components from a local folder). This one has to come
+  # first: its wait goes before the actions the base runs on connecting.
+  wait_for_network_and_flasher:
+    voice_assistant:
+      on_client_connected:
+        - wait_until:
+            lambda: return id(network_controller).ready();
+        - wait_until:
+            not: memory_flasher.in_progress
+        - delay: 2s
+    script:
+      - id: !extend network_connection_ready
+        then:
+          - component.update: update_http_request
+  # The tag is bumped automatically when the maker releases a new version.
+  vendor: github://FutureProofHomes/Satellite1-ESPHome/config/satellite1.base.yaml@v0.3.0
+  vendor_components: github://FutureProofHomes/Satellite1-ESPHome/config/common/components.external.yaml@v0.3.0
+
+esphome:
+  project:
+    # Same project name as the maker, so Home Assistant treats it as a Satellite1.
+    name: FutureProofHomes.Satellite1
+    version: dev  # replaced by the build with the feed version
+
+logger:
+  deassert_rts_dtr: true
+  hardware_uart: USB_SERIAL_JTAG
+  level: debug
+  logs:
+    ltr_als_ps: WARN
+
+ota:
+  - platform: http_request
+    id: ota_http_request
+
+update:
+  - platform: http_request
+    name: None
+    id: update_http_request
+    source: ${feed_manifest}
+    update_interval: never
+
+switch:
+  # Rollback: on = the update entity offers the maker's firmware instead of ours.
+  - platform: template
+    id: vendor_firmware
+    name: Stock firmware updates
+    icon: mdi:backup-restore
+    disabled_by_default: true
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - lambda: id(update_http_request).set_source_url("${vendor_manifest}");
+      - component.update: update_http_request
+    on_turn_off:
+      - lambda: id(update_http_request).set_source_url("${feed_manifest}");
+      - component.update: update_http_request
+
+# Our "Hey Melody" wake word, next to the maker's Okay Nabu and Hey Jarvis. Pick
+# the active one in Home Assistant (device page > Wake word). The build version
+# covers the model files too, so a new model gives an update offer by itself.
+micro_wake_word:
+  models:
+    - model: wake_words/hey_melody.json
+      id: hey_melody
+
+select:
+  # The maker's sensitivity select sets cutoffs per built-in model; add ours.
+  # Same values as the Voice PE.
+  - id: !extend mww_sensitivity_select
+    on_value:
+      - lambda: |-
+          if (x == "Slightly sensitive") {
+            id(hey_melody).set_probability_cutoff(253);  // 0.99
+          } else if (x == "Moderately sensitive") {
+            id(hey_melody).set_probability_cutoff(242);  // 0.95
+          } else if (x == "Very sensitive") {
+            id(hey_melody).set_probability_cutoff(230);  // 0.90
+          }

@@ -5,12 +5,16 @@ name: Firmware
 # Runs when a device file changes, daily to pick up new vendor releases, or by hand.
 # The daily run also retries a build that never got published: the feed's source.txt
 # says which commit it was built from. So a broken build fails every day until it's
-# fixed, and Home Assistant alerts on it (home-assistant-config packages/firmware_builds.yaml).
+# fixed. The other devices are published anyway, and the broken one keeps the firmware it
+# had there (keep_published.py). A pull request builds everything and publishes nothing.
+# Home Assistant alerts on a failed run (home-assistant-config packages/firmware_builds.yaml).
 
 on:
   push:
     branches: [main]
     paths: ["devices/**", ".github/esphome-version"]
+  pull_request:
+    paths: ["devices/**", ".github/**"]
   schedule:
     - cron: "17 10 * * *"  # daily, ~5 AM ET
   workflow_dispatch:
@@ -21,7 +25,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: firmware
+  group: firmware-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
   cancel-in-progress: false
 
 jobs:
@@ -40,6 +44,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo build=true >> "$GITHUB_OUTPUT"  # as it is, no bumps
+            exit 0
+          fi
           changed=$(python3 .github/scripts/bump_vendor.py)
           if [ "${{ github.event_name }}" = "schedule" ] && [ -z "$changed" ]; then
             changed=$(.github/scripts/unpublished.sh)
@@ -70,6 +78,7 @@ jobs:
       matrix:
         file:
           - devices/voice-pe.yaml
+          - devices/satellite1.yaml
           - devices/kitchen-esp32.yaml
           - devices/basement-esp32.yaml
           - devices/basement-workbench-esp32.yaml
@@ -91,10 +100,16 @@ jobs:
           # Devices without a vendor package (Bluetooth proxies) use the
           # ESPHome version instead, and their hash covers the shared base
           # too, so a release or a common/ change offers an update.
-          esphome=$(cat .github/esphome-version)
+          # A device can pin its own ESPHome with an "# esphome-version:" line.
+          # A vendor device's hash covers the wake word models too, unless Home
+          # Assistant marks the model in the file ("# wake-word-model:").
+          esphome=$(sed -n 's/^# esphome-version: *//p' "${{ matrix.file }}" | head -1)
+          esphome=${esphome:-$(cat .github/esphome-version)}
           tag=$(grep -oP 'github://\S+?@\K[\w.\-]+' "${{ matrix.file }}" | head -1 || true)
           if [ -n "$tag" ]; then
-            hash=$(sha256sum "${{ matrix.file }}" | cut -c1-7)
+            files=("${{ matrix.file }}")
+            grep -q '^# wake-word-model:' "${{ matrix.file }}" || files+=(devices/wake_words/*)
+            hash=$(cat "${files[@]}" | sha256sum | cut -c1-7)
           else
             tag="$esphome"
             hash=$(cat "${{ matrix.file }}" devices/common/*.yaml .github/esphome-version | sha256sum | cut -c1-7)
@@ -128,11 +143,16 @@ jobs:
   publish:
     name: Publish to Pages
     needs: [vendor, build]
+    # also when a device failed: the others still get theirs
+    if: ${{ !cancelled() && needs.vendor.outputs.build == 'true' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.vendor.outputs.sha }}
       - uses: actions/download-artifact@v4
         with:
           pattern: site-*
@@ -141,7 +161,13 @@ jobs:
       - name: Finish the site
         run: |
           touch site/.nojekyll
-          echo "${{ needs.vendor.outputs.sha }}" > site/source.txt
+          missing=$(python3 .github/scripts/keep_published.py site https://replicaobscura.github.io/esphome-firmware)
+          if [ -z "$missing" ]; then
+            echo "${{ needs.vendor.outputs.sha }}" > site/source.txt
+          else
+            echo "::warning::Not built, kept as published:" $missing
+            echo incomplete > site/source.txt  # not a commit, so the daily run tries again
+          fi
           find site -type f
       - uses: actions/upload-pages-artifact@v3
         with:

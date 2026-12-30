@@ -6,7 +6,9 @@ A device file pins its vendor like this (tag after the @):
     vendor: github://esphome/home-assistant-voice-pe/home-assistant-voice.factory.yaml@26.9.0
 Any raw.githubusercontent.com/<same repo>/<tag>/ URLs in the file (pinned
 sound files) move with it. Prints the files it changed, one per line.
-Pre-releases and drafts are ignored.
+An "ext_comp_repo_ref: <tag>" line (Satellite1's components) moves too, and a
+device with an "# esphome-version:" line gets the version from the vendor's
+requirements.txt at that tag. Pre-releases and drafts are ignored.
 """
 import json
 import os
@@ -31,6 +33,20 @@ def latest_tag(repo: str) -> str | None:
         return None
 
 
+def vendor_esphome(repo: str, tag: str) -> str | None:
+    """The ESPHome version the vendor builds this release with."""
+    try:
+        with urllib.request.urlopen(
+                f"https://raw.githubusercontent.com/{repo}/{tag}/requirements.txt", timeout=30) as r:
+            found = re.search(r"^esphome==([\w.]+)", r.read().decode(), re.M)
+            return found.group(1) if found else None
+    except Exception as e:
+        print(f"warning: {repo} requirements.txt: {e}", file=sys.stderr)
+        return None
+
+
+ESPHOME_LINE = re.compile(r"^# esphome-version: *\S+", re.M)
+
 changed = []
 for path in sorted(Path("devices").glob("*.yaml")):
     text = path.read_text()
@@ -39,6 +55,12 @@ for path in sorted(Path("devices").glob("*.yaml")):
         latest = latest_tag(repo)
         if not latest or latest == tag:
             continue
+        if ESPHOME_LINE.search(new):
+            esphome = vendor_esphome(repo, latest)
+            if not esphome:
+                continue  # stay on the old release, try again tomorrow
+            new = ESPHOME_LINE.sub(f"# esphome-version: {esphome}", new)
+            new = new.replace(f"ext_comp_repo_ref: {tag}", f"ext_comp_repo_ref: {latest}")
         new = new.replace(f"@{tag}", f"@{latest}")
         new = new.replace(f"raw.githubusercontent.com/{repo}/{tag}/",
                           f"raw.githubusercontent.com/{repo}/{latest}/")

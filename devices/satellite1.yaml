@@ -295,7 +295,8 @@ voice_assistant:
           - lambda: |-
               id(answer_is_ours) = false;
               const bool asked = voice_assistant_access::continue_conversation(id(va));
-              id(listen_again) = asked || (id(keep_listening).state && !id(hold_listening).state && !id(wrapped_up));
+              // Not while the TV is on, also not after a question: the TV would answer it
+              id(listen_again) = !id(hold_listening).state && (asked || (id(keep_listening).state && !id(wrapped_up)));
               id(listens_by_itself_next) = id(listen_again) && !asked;
               voice_assistant_access::response(id(va)) = voice_assistant::MediaPlayerResponseState::URL_SENT;
               // Every way to stop her clears this, also the button, so it shows whether someone did

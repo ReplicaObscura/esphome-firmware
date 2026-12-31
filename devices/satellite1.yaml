@@ -428,14 +428,40 @@ script:
                 again = again && id(listen_again);
                 voice_assistant_access::response(id(va)) = voice_assistant::MediaPlayerResponseState::FINISHED;
           else:
+            # Straight from Home Assistant without encryption, which starts sooner
+            # (Lana is fine with that at home). Its address is the one it called from.
             - lambda: |-
-                id(external_media_player).make_call().set_media_url(id(answer_url)).set_announcement(true).perform();
-            - wait_until:
+                std::string url = id(answer_url);
+                auto *home_assistant = id(va).get_api_connection();
+                const size_t path = url.find("/api/");
+                if (home_assistant != nullptr && url.rfind("https://", 0) == 0 && path != std::string::npos) {
+                  char ip[socket::SOCKADDR_STR_LEN];
+                  const std::string from = home_assistant->get_peername_to(ip);
+                  if (from.find('.') != std::string::npos) url = "http://" + from + ":8123" + url.substr(path);
+                }
+                ESP_LOGD("answer", "Playing %s", url.c_str());
+                id(external_media_player).make_call().set_media_url(url).set_announcement(true).perform();
+            - wait_until: &answer_starts
                 condition:
                   lambda: |-
                     return !voice_assistant_access::continue_conversation(id(va)) ||
                            voice_assistant_access::response(id(va)) != voice_assistant::MediaPlayerResponseState::URL_SENT;
-                timeout: 15s
+                timeout: 6s
+            # That didn't work, so use the address that Home Assistant gave
+            - if:
+                condition:
+                  lambda: |-
+                    return voice_assistant_access::continue_conversation(id(va)) &&
+                           voice_assistant_access::response(id(va)) == voice_assistant::MediaPlayerResponseState::URL_SENT;
+                then:
+                  - logger.log:
+                      level: WARN
+                      format: "The answer didn't start, trying the encrypted address"
+                  - lambda: |-
+                      id(external_media_player).make_call().set_media_url(id(answer_url)).set_announcement(true).perform();
+                  - wait_until:
+                      <<: *answer_starts
+                      timeout: 15s
             - lambda: |-
                 bool &again = voice_assistant_access::continue_conversation(id(va));
                 again = again && id(listen_again);

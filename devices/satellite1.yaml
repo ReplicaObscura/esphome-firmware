@@ -16,8 +16,6 @@ substitutions:
   vendor_manifest: https://raw.githubusercontent.com/FutureProofHomes/Documentation/refs/heads/main/manifest.json
   # The maker's components, from the same release as the packages below.
   ext_comp_repo_ref: v0.3.0
-  # Home Assistant without encryption, for this speaker's silent copy of an answer.
-  home_assistant_url: http://homeassistant:8123
 
 packages:
   # From the maker's config/satellite1.yaml, which can't be used as a remote
@@ -144,16 +142,6 @@ micro_wake_word:
   # Runs right after the maker's own actions have started listening
   on_wake_word_detected:
     - lambda: id(woken_at) = millis();
-    - script.stop: listen_after_the_pair
-    # "Hey Melody" or "stop" during an answer on the pair: this speaker only
-    # stopped its own silent copy, so Home Assistant has to stop the pair.
-    - if:
-        condition:
-          lambda: return id(answer_on_pair);
-        then:
-          - homeassistant.event:
-              event: esphome.satellite_answer_stop
-          - lambda: id(answer_on_pair) = false;
 
 # Home Assistant listens for 15 seconds before it gives up on silence, and that
 # can't be set there. After a false wake that's a long time, so stop sooner when
@@ -164,8 +152,20 @@ globals:
     type: uint32_t
     restore_value: no
     initial_value: '0'
-  # This speaker's answer was handed to the pair, and still plays there.
-  - id: answer_on_pair
+  # Her answer is played by the scripts below, not by ESPHome's voice assistant.
+  - id: answer_is_ours
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # The address of the answer on the pair, and of the last one that ended there.
+  - id: answer_url
+    type: std::string
+    restore_value: no
+  - id: answer_done_url
+    type: std::string
+    restore_value: no
+  # Listen again after this answer.
+  - id: listen_again
     type: bool
     restore_value: no
     initial_value: 'false'
@@ -195,38 +195,40 @@ globals:
     restore_value: no
     initial_value: 'false'
 
-# Answers on a stereo pair (docs/voice-satellites.md in home-assistant-config).
-# Each speaker plays its own answers, and only Music Assistant can play on two in
-# step. So with "Answers on the pair" on, the speaker sends the answer's address
-# to Home Assistant, which plays it on the pair, and plays it itself too, but
-# silently: the maker's lights and "stop" go by that copy. The switch belongs to
-# Home Assistant, which turns it off when the pair can't play, and this speaker
-# then answers by itself again.
+# Playing her answers (docs/voice-satellites.md in home-assistant-config).
 #
-# Listening again after an answer. ESPHome does that when her answer ends with a
+# ESPHome 2026.10 takes an answer for finished when it hasn't started within two
+# seconds, and it often takes longer. Then "stop" doesn't work, and a follow-up
+# opens the microphone while she talks. Newer versions wait 15 seconds, but the
+# maker's release needs this one. So this file plays the answers, and tells the
+# voice assistant when one is over (common/voice_assistant_access.h).
+#
+# Answers on a stereo pair: each speaker plays its own answers, and only Music
+# Assistant can play on two in step. So with "Answers on the pair" on, the speaker
+# sends the answer's address to Home Assistant, which plays it on the pair. This
+# speaker plays nothing itself and waits until the pair is done: it sees that
+# itself, or over music, where it can't, Home Assistant says so. The switch belongs
+# to Home Assistant, which turns it off when the pair can't play, and this speaker
+# then answers by itself.
+#
+# Listening again after an answer: ESPHome does that when her answer ends with a
 # question mark. "Keep listening after an answer" adds every other answer, until
-# someone wraps up or says nothing. ESPHome opens the microphone as soon as this
-# speaker's own copy ends, but the pair ends later. So after an answer on the pair
-# this file does it: listen_after_the_pair. ESPHome has no setting for either, so
-# the lambdas below reach into its voice assistant (common/voice_assistant_access.h).
+# someone wraps up or says nothing.
 voice_assistant:
   on_start:
     - lambda: |-
-        id(answer_on_pair) = false;
-        id(music_override) = 0;
+        // Silent until the answer that was stopped has ended on the pair
+        if (id(music_override) != 3) id(music_override) = 0;
         id(music_was_on) = id(external_media_player).state == media_player::MEDIA_PLAYER_STATE_PLAYING;
         id(wrapped_up) = false;
         const bool woken = id(woken_at) != 0 && millis() - id(woken_at) < 3000;
         id(listens_by_itself) = id(listens_by_itself_next) && !woken;
         id(listens_by_itself_next) = false;
-        // The encrypted address keeps this speaker so busy that it can join the pair late
-        if (id(pair_answers).state) {
-          std::string &url = voice_assistant_access::answer_url(id(va));
-          const size_t path = url.find("/api/");
-          if (url.rfind("https://", 0) == 0 && path != std::string::npos) {
-            url = "${home_assistant_url}" + url.substr(path);
-          }
-        }
+        id(answer_is_ours) = false;
+        // Without this address ESPHome doesn't start an answer before it's complete
+        voice_assistant_access::answer_url(id(va)).clear();
+    - script.stop: play_answer
+    - script.execute: apply_music_override
   on_listening:
     - script.execute: stop_when_nobody_talks
   on_stt_end:
@@ -270,28 +272,27 @@ voice_assistant:
           for (size_t i = 0; !found && i < sizeof(FILLERS) / sizeof(FILLERS[0]); i++) found = skip(FILLERS[i]);
         }
         id(wrapped_up) = ended && at >= said.size();
-  on_intent_progress:
+  on_tts_start:
+    # Keeps ESPHome from playing the answer. Announcements don't come by here.
+    - lambda: |-
+        id(answer_is_ours) = true;
+        voice_assistant_access::started_streaming(id(va)) = true;
+  on_tts_end:
     - if:
         condition:
-          # The address of an answer that is still being made
-          lambda: return !x.empty();
+          lambda: return id(answer_is_ours);
         then:
-          - script.execute:
-              id: answer_on_the_pair
-              url: !lambda return x;
-  on_tts_end:
-    - script.execute:
-        id: answer_on_the_pair
-        url: !lambda return x;
-    - lambda: |-
-        bool &again = voice_assistant_access::listen_again(id(va));
-        const bool asked = again;
-        const bool listen = asked || (id(keep_listening).state && !id(hold_listening).state && !id(wrapped_up));
-        id(listens_by_itself_next) = listen && !asked;
-        again = listen && !id(answer_on_pair);
-        if (listen && id(answer_on_pair)) {
-          id(listen_after_the_pair).execute();
-        }
+          - lambda: |-
+              id(answer_is_ours) = false;
+              const bool asked = voice_assistant_access::continue_conversation(id(va));
+              id(listen_again) = asked || (id(keep_listening).state && !id(hold_listening).state && !id(wrapped_up));
+              id(listens_by_itself_next) = id(listen_again) && !asked;
+              voice_assistant_access::response(id(va)) = voice_assistant::MediaPlayerResponseState::URL_SENT;
+              // Every way to stop her clears this, also the button, so it shows whether someone did
+              voice_assistant_access::continue_conversation(id(va)) = true;
+              id(answer_url) = x;
+          - script.execute: play_answer
+          - script.execute: stop_word_during_answer
   on_error:
     # Nobody talked to her, so no red light
     - if:
@@ -324,6 +325,12 @@ api:
         - lambda: id(music_override) = 2;
         - script.execute: apply_music_override
         - script.execute: end_music_override
+    # The answer has ended on the pair.
+    - action: answer_done
+      variables:
+        url: string
+      then:
+        - lambda: id(answer_done_url) = url;
     # For "stop" during an answer: Music Assistant can't stop an announcement.
     - action: music_silent
       then:
@@ -374,77 +381,90 @@ script:
                 duration: 1.0s
       - lambda: id(music_override) = 0;
 
-  - id: answer_on_the_pair
-    mode: single
-    parameters:
-      url: string
+  - id: play_answer
+    mode: restart
     then:
       - if:
           condition:
-            and:
-              - switch.is_on: pair_answers
-              - lambda: return !id(answer_on_pair);
+            # Not on the pair while that still plays, silently, an answer that was stopped
+            lambda: return id(pair_answers).state && id(music_override) != 3;
           then:
-            - lambda: id(answer_on_pair) = true;
-            - mixer_speaker.apply_ducking:
-                id: announcement_mixing_input
-                decibel_reduction: 50
-                duration: 0.0s
             - homeassistant.event:
                 event: esphome.satellite_answer
                 data:
-                  url: !lambda return url;
-            - script.execute: end_answer_on_the_pair
-
-  - id: end_answer_on_the_pair
-    mode: restart
-    then:
-      - wait_until:
-          condition:
-            media_player.is_announcing: external_media_player
-          timeout: 20s
-      - wait_until:
-          condition:
-            not:
-              media_player.is_announcing: external_media_player
-          timeout: 5min
-      - mixer_speaker.apply_ducking:
-          id: announcement_mixing_input
-          decibel_reduction: 0
-          duration: 0.0s
-      - delay: 1s
-      - lambda: id(answer_on_pair) = false;
-
-  - id: listen_after_the_pair
-    mode: restart
-    then:
-      - wait_until:
-          condition:
-            and:
-              - not:
-                  voice_assistant.is_running:
-              - not:
-                  media_player.is_announcing: external_media_player
-          timeout: 5min
-      # The pair's answer is music to this speaker. Over other music there's no
-      # telling when it ends, but it's never much later than the silent copy.
-      - delay: !lambda 'return id(music_was_on) ? 1500 : 500;'
-      - if:
-          condition:
-            lambda: return !id(music_was_on);
-          then:
+                  url: !lambda return id(answer_url);
+            # The answer reaches this speaker as music. It may take a while to make.
             - wait_until:
                 condition:
-                  lambda: return id(external_media_player).state != media_player::MEDIA_PLAYER_STATE_PLAYING;
-                timeout: 8s
+                  lambda: |-
+                    return !voice_assistant_access::continue_conversation(id(va)) || id(answer_done_url) == id(answer_url) ||
+                           (!id(music_was_on) && id(external_media_player).state == media_player::MEDIA_PLAYER_STATE_PLAYING);
+                timeout: 20s
+            - if:
+                condition:
+                  lambda: |-
+                    return id(music_was_on) || id(external_media_player).state == media_player::MEDIA_PLAYER_STATE_PLAYING;
+                then:
+                  - wait_until:
+                      condition:
+                        lambda: |-
+                          return !voice_assistant_access::continue_conversation(id(va)) || id(answer_done_url) == id(answer_url) ||
+                                 (!id(music_was_on) && id(external_media_player).state != media_player::MEDIA_PLAYER_STATE_PLAYING);
+                      timeout: 3min
+                else:
+                  # Nothing came, so there's nothing to follow up on
+                  - lambda: id(listen_again) = false;
+            - if:
+                condition:
+                  lambda: return !voice_assistant_access::continue_conversation(id(va));
+                then:
+                  # This speaker can't stop the pair
+                  - homeassistant.event:
+                      event: esphome.satellite_answer_stop
+                else:
+                  - delay: 500ms
+            - lambda: |-
+                bool &again = voice_assistant_access::continue_conversation(id(va));
+                again = again && id(listen_again);
+                voice_assistant_access::response(id(va)) = voice_assistant::MediaPlayerResponseState::FINISHED;
+          else:
+            - lambda: |-
+                id(external_media_player).make_call().set_media_url(id(answer_url)).set_announcement(true).perform();
+            - wait_until:
+                condition:
+                  lambda: |-
+                    return !voice_assistant_access::continue_conversation(id(va)) ||
+                           voice_assistant_access::response(id(va)) != voice_assistant::MediaPlayerResponseState::URL_SENT;
+                timeout: 15s
+            - lambda: |-
+                bool &again = voice_assistant_access::continue_conversation(id(va));
+                again = again && id(listen_again);
+                // Stopped before it started, or it never started. Otherwise ESPHome sees it end.
+                if (voice_assistant_access::response(id(va)) == voice_assistant::MediaPlayerResponseState::URL_SENT) {
+                  again = false;
+                  id(external_media_player).make_call().set_command(media_player::MEDIA_PLAYER_COMMAND_STOP).set_announcement(true).perform();
+                  voice_assistant_access::response(id(va)) = voice_assistant::MediaPlayerResponseState::FINISHED;
+                }
+
+  # Just "stop", without the wake word. The maker's own script gives up when the
+  # answer hasn't started after a second, and never sees one on the pair.
+  - id: stop_word_during_answer
+    mode: restart
+    then:
+      - script.stop: activate_stop_word_once
+      - delay: 500ms
+      - micro_wake_word.enable_model: stop
+      - wait_until:
+          condition:
+            lambda: |-
+              const auto response = voice_assistant_access::response(id(va));
+              return response != voice_assistant::MediaPlayerResponseState::URL_SENT &&
+                     response != voice_assistant::MediaPlayerResponseState::PLAYING;
       - if:
           condition:
-            and:
-              - not:
-                  voice_assistant.is_running:
-              - lambda: return !id(satellite1_id).microphone_mute().effectively_muted(millis());
+            switch.is_off: timer_ringing
           then:
-            - voice_assistant.start:
+            - micro_wake_word.disable_model: stop
 
   - id: stop_when_nobody_talks
     mode: restart

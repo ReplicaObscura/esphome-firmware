@@ -44,6 +44,8 @@ esphome:
     # Same project name as the maker, so Home Assistant treats it as a Satellite1.
     name: FutureProofHomes.Satellite1
     version: dev  # replaced by the build with the feed version
+  includes:
+    - common/voice_assistant_access.h
   on_boot:
     # Our volume scale, so a percent is about as loud as the same percent on a
     # Google speaker. The maker spreads 0-100% evenly over 52.5 dB, which leaves
@@ -206,7 +208,7 @@ globals:
 # someone wraps up or says nothing. ESPHome opens the microphone as soon as this
 # speaker's own copy ends, but the pair ends later. So after an answer on the pair
 # this file does it: listen_after_the_pair. ESPHome has no setting for either, so
-# the lambdas below reach into two protected members of its voice assistant.
+# the lambdas below reach into its voice assistant (common/voice_assistant_access.h).
 voice_assistant:
   on_start:
     - lambda: |-
@@ -219,10 +221,7 @@ voice_assistant:
         id(listens_by_itself_next) = false;
         // The encrypted address keeps this speaker so busy that it can join the pair late
         if (id(pair_answers).state) {
-          struct Open : voice_assistant::VoiceAssistant {
-            static std::string &url(voice_assistant::VoiceAssistant *va) { return va->*(&Open::tts_response_url_); }
-          };
-          std::string &url = Open::url(id(va));
+          std::string &url = voice_assistant_access::answer_url(id(va));
           const size_t path = url.find("/api/");
           if (url.rfind("https://", 0) == 0 && path != std::string::npos) {
             url = "${home_assistant_url}" + url.substr(path);
@@ -285,10 +284,7 @@ voice_assistant:
         id: answer_on_the_pair
         url: !lambda return x;
     - lambda: |-
-        struct Open : voice_assistant::VoiceAssistant {
-          static bool &again(voice_assistant::VoiceAssistant *va) { return va->*(&Open::continue_conversation_); }
-        };
-        bool &again = Open::again(id(va));
+        bool &again = voice_assistant_access::listen_again(id(va));
         const bool asked = again;
         const bool listen = asked || (id(keep_listening).state && !id(hold_listening).state && !id(wrapped_up));
         id(listens_by_itself_next) = listen && !asked;

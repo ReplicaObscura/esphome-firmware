@@ -185,6 +185,11 @@ globals:
     type: bool
     restore_value: no
     initial_value: 'false'
+  # Melody decided that nothing she heard was meant for her.
+  - id: not_for_her
+    type: bool
+    restore_value: no
+    initial_value: 'false'
   # The next time, or this time, she listens by herself, without having asked.
   - id: listens_by_itself_next
     type: bool
@@ -221,6 +226,7 @@ voice_assistant:
         if (id(music_override) != 3) id(music_override) = 0;
         id(music_was_on) = id(external_media_player).state == media_player::MEDIA_PLAYER_STATE_PLAYING;
         id(wrapped_up) = false;
+        id(not_for_her) = false;
         const bool woken = id(woken_at) != 0 && millis() - id(woken_at) < 3000;
         id(listens_by_itself) = id(listens_by_itself_next) && !woken;
         id(listens_by_itself_next) = false;
@@ -231,6 +237,7 @@ voice_assistant:
     - script.execute: apply_music_override
   on_listening:
     - script.execute: stop_when_nobody_talks
+    - script.execute: stop_when_the_tv_talks
   on_stt_end:
     # The same endings as LiveChat.isWrapUp in the Melody app
     - lambda: |-
@@ -274,7 +281,10 @@ voice_assistant:
         id(wrapped_up) = ended && at >= said.size();
   on_tts_start:
     # Keeps ESPHome from playing the answer. Announcements don't come by here.
+    # NOT_FOR_ME is what her instructions (prompts/melody.jinja in
+    # home-assistant-config) have her write when a TV or a talk nearby woke her.
     - lambda: |-
+        id(not_for_her) = x.find("NOT_FOR_ME") != std::string::npos;
         id(answer_is_ours) = true;
         voice_assistant_access::started_streaming(id(va)) = true;
   on_tts_end:
@@ -291,8 +301,18 @@ voice_assistant:
               // Every way to stop her clears this, also the button, so it shows whether someone did
               voice_assistant_access::continue_conversation(id(va)) = true;
               id(answer_url) = x;
-          - script.execute: play_answer
-          - script.execute: stop_word_during_answer
+          - if:
+              condition:
+                lambda: return id(not_for_her);
+              then:
+                - logger.log: "That wasn't for Melody, so no answer"
+                - lambda: |-
+                    id(listen_again) = id(listens_by_itself_next) = false;
+                    voice_assistant_access::continue_conversation(id(va)) = false;
+                    voice_assistant_access::response(id(va)) = voice_assistant::MediaPlayerResponseState::FINISHED;
+              else:
+                - script.execute: play_answer
+                - script.execute: stop_word_during_answer
   on_error:
     # Nobody talked to her, so no red light
     - if:
@@ -523,6 +543,23 @@ script:
                       id: media_mixing_input
                       decibel_reduction: 0
                       duration: 1.0s
+
+  # While a TV talks there's no silence, so Home Assistant would listen for its
+  # full 15 seconds. "Hold automatic listening" is on while the room's TV is.
+  - id: stop_when_the_tv_talks
+    mode: restart
+    then:
+      - delay: 8s
+      - if:
+          condition:
+            lambda: |-
+              return id(hold_listening).state &&
+                     id(voice_assistant_phase) == ${voice_assist_listening_for_command_phase_id} &&
+                     voice_assistant_access::end_of_request(id(va));
+          then:
+            - logger.log: "The TV is on, so 8 seconds is enough"
+            - lambda: id(voice_assistant_phase) = ${voice_assist_thinking_phase_id};
+            - script.execute: control_leds
 
 select:
   # The maker's sensitivity select sets cutoffs per built-in model; add ours.

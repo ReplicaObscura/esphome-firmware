@@ -42,11 +42,37 @@ struct Response {
 };
 template struct Expose<Response, &VoiceAssistant::media_player_response_state_>;
 
+// Whether the microphone is on, and the way to turn it off without ending the turn
+struct CurrentState {
+  using Member = esphome::voice_assistant::State VoiceAssistant::*;
+  friend Member member(CurrentState);
+};
+template struct Expose<CurrentState, &VoiceAssistant::state_>;
+
+struct SetState {
+  using Member = void (VoiceAssistant::*)(esphome::voice_assistant::State, esphome::voice_assistant::State);
+  friend Member member(SetState);
+};
+template struct Expose<SetState, &VoiceAssistant::set_state_>;
+
 inline std::string &answer_url(VoiceAssistant *va) { return va->*member(AnswerUrl{}); }
 inline bool &continue_conversation(VoiceAssistant *va) { return va->*member(ContinueConversation{}); }
 inline bool &started_streaming(VoiceAssistant *va) { return va->*member(StartedStreaming{}); }
 inline esphome::voice_assistant::MediaPlayerResponseState &response(VoiceAssistant *va) {
   return va->*member(Response{});
+}
+
+// Stops listening and has Home Assistant answer what it heard so far. ESPHome's own
+// stop throws that away.
+inline bool end_of_request(VoiceAssistant *va) {
+  using esphome::voice_assistant::State;
+  auto *home_assistant = va->get_api_connection();
+  if (home_assistant == nullptr || va->*member(CurrentState{}) != State::STREAMING_MICROPHONE) return false;
+  esphome::api::VoiceAssistantAudio end;
+  end.end = true;
+  if (!home_assistant->send_message(end)) return false;
+  (va->*member(SetState{}))(State::STOP_MICROPHONE, State::AWAITING_RESPONSE);
+  return true;
 }
 
 }  // namespace voice_assistant_access

@@ -16,8 +16,8 @@ substitutions:
   vendor_manifest: https://raw.githubusercontent.com/FutureProofHomes/Documentation/refs/heads/main/manifest.json
   # The maker's components, from the same release as the packages below.
   ext_comp_repo_ref: v0.3.0
-  # A second of silence, played after an answer that went to a pair.
-  silence_url: http://homeassistant:8123/local/chimes/lead/silence.mp3
+  # Home Assistant without encryption, for this speaker's silent copy of an answer.
+  home_assistant_url: http://homeassistant:8123
 
 packages:
   # From the maker's config/satellite1.yaml, which can't be used as a remote
@@ -44,6 +44,8 @@ esphome:
     # Same project name as the maker, so Home Assistant treats it as a Satellite1.
     name: FutureProofHomes.Satellite1
     version: dev  # replaced by the build with the feed version
+  includes:
+    - common/voice_assistant_access.h
   on_boot:
     # Our volume scale, so a percent is about as loud as the same percent on a
     # Google speaker. The maker spreads 0-100% evenly over 52.5 dB, which leaves
@@ -99,6 +101,23 @@ switch:
     entity_category: config
     optimistic: true
     restore_mode: ALWAYS_OFF
+  # Like the live chat in the Melody app: listen again after every answer, not
+  # only after a question. See "Listening again after an answer" below.
+  - platform: template
+    id: keep_listening
+    name: Keep listening after an answer
+    icon: mdi:chat-processing
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  # Set by Home Assistant while the room's TV is on, or she'd talk with the TV.
+  - platform: template
+    id: hold_listening
+    name: Hold automatic listening
+    icon: mdi:television
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
   # Rollback: on = the update entity offers the maker's firmware instead of ours.
   - platform: template
     id: vendor_firmware
@@ -125,6 +144,7 @@ micro_wake_word:
   # Runs right after the maker's own actions have started listening
   on_wake_word_detected:
     - lambda: id(woken_at) = millis();
+    - script.stop: listen_after_the_pair
     # "Hey Melody" or "stop" during an answer on the pair: this speaker only
     # stopped its own silent copy, so Home Assistant has to stop the pair.
     - if:
@@ -155,21 +175,101 @@ globals:
     type: int
     restore_value: no
     initial_value: '0'
+  # Music was playing here when she started listening.
+  - id: music_was_on
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # What was said ends the conversation: "thanks", "that's all", "never mind".
+  - id: wrapped_up
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # The next time, or this time, she listens by herself, without having asked.
+  - id: listens_by_itself_next
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: listens_by_itself
+    type: bool
+    restore_value: no
+    initial_value: 'false'
 
 # Answers on a stereo pair (docs/voice-satellites.md in home-assistant-config).
 # Each speaker plays its own answers, and only Music Assistant can play on two in
 # step. So with "Answers on the pair" on, the speaker sends the answer's address
 # to Home Assistant, which plays it on the pair, and plays it itself too, but
-# silently: the maker's lights, "stop" and follow-up questions all wait for that
-# copy to end. The switch belongs to Home Assistant, which turns it off when the
-# pair can't play, and this speaker then answers by itself again.
+# silently: the maker's lights and "stop" go by that copy. The switch belongs to
+# Home Assistant, which turns it off when the pair can't play, and this speaker
+# then answers by itself again.
+#
+# Listening again after an answer. ESPHome does that when her answer ends with a
+# question mark. "Keep listening after an answer" adds every other answer, until
+# someone wraps up or says nothing. ESPHome opens the microphone as soon as this
+# speaker's own copy ends, but the pair ends later. So after an answer on the pair
+# this file does it: listen_after_the_pair. ESPHome has no setting for either, so
+# the lambdas below reach into its voice assistant (common/voice_assistant_access.h).
 voice_assistant:
   on_start:
     - lambda: |-
         id(answer_on_pair) = false;
         id(music_override) = 0;
+        id(music_was_on) = id(external_media_player).state == media_player::MEDIA_PLAYER_STATE_PLAYING;
+        id(wrapped_up) = false;
+        const bool woken = id(woken_at) != 0 && millis() - id(woken_at) < 3000;
+        id(listens_by_itself) = id(listens_by_itself_next) && !woken;
+        id(listens_by_itself_next) = false;
+        // The encrypted address keeps this speaker so busy that it can join the pair late
+        if (id(pair_answers).state) {
+          std::string &url = voice_assistant_access::answer_url(id(va));
+          const size_t path = url.find("/api/");
+          if (url.rfind("https://", 0) == 0 && path != std::string::npos) {
+            url = "${home_assistant_url}" + url.substr(path);
+          }
+        }
   on_listening:
     - script.execute: stop_when_nobody_talks
+  on_stt_end:
+    # The same endings as LiveChat.isWrapUp in the Melody app
+    - lambda: |-
+        static const char *const FILLERS[] = {"ok", "okay", "cool", "great", "perfect", "alright", "awesome", "nice",
+                                              "lovely", "oh", "um", "uh", "well", "so", "yeah", "yep", "yes", "no",
+                                              "nah", "hey", "melody"};
+        // Longest first
+        static const char *const ENDINGS[] = {
+            "thank you very much", "thats all for now", "thank you so much", "talk to you later", "thats it for now",
+            "thats everything", "nothing else", "thanks so much", "thanks a lot", "never mind", "im all set", "talk later",
+            "good night", "that is all", "that is it", "thank you", "goodnight", "nevermind", "were good", "were done",
+            "all done", "all set", "good bye", "thats all", "goodbye", "nothing", "bye bye", "see you", "im good",
+            "im done", "thats it", "thanks", "cheers", "cancel", "later", "nope", "stop", "done", "bye"};
+        std::string said = " ";
+        for (const char c : std::string(x)) {
+          if (isalpha((unsigned char) c)) {
+            said += (char) tolower((unsigned char) c);
+          } else if (c != '\'' && (unsigned char) c < 0x80 && said.back() != ' ') {
+            said += ' ';
+          }
+        }
+        if (said.back() != ' ') said += ' ';
+        size_t at = 1;
+        bool ended = false;
+        auto skip = [&](const char *word) {
+          const std::string w = std::string(word) + " ";
+          if (said.compare(at, w.size(), w) != 0) return false;
+          at += w.size();
+          return true;
+        };
+        for (bool found = true; found && at < said.size();) {
+          found = false;
+          for (const char *word : ENDINGS) {
+            if (skip(word)) {
+              found = ended = true;
+              break;
+            }
+          }
+          for (size_t i = 0; !found && i < sizeof(FILLERS) / sizeof(FILLERS[0]); i++) found = skip(FILLERS[i]);
+        }
+        id(wrapped_up) = ended && at >= said.size();
   on_intent_progress:
     - if:
         condition:
@@ -183,6 +283,23 @@ voice_assistant:
     - script.execute:
         id: answer_on_the_pair
         url: !lambda return x;
+    - lambda: |-
+        bool &again = voice_assistant_access::listen_again(id(va));
+        const bool asked = again;
+        const bool listen = asked || (id(keep_listening).state && !id(hold_listening).state && !id(wrapped_up));
+        id(listens_by_itself_next) = listen && !asked;
+        again = listen && !id(answer_on_pair);
+        if (listen && id(answer_on_pair)) {
+          id(listen_after_the_pair).execute();
+        }
+  on_error:
+    # Nobody talked to her, so no red light
+    - if:
+        condition:
+          lambda: return id(listens_by_itself) && code == "stt-no-text-recognized";
+        then:
+          - lambda: id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
+          - script.execute: control_leds
 
 media_player:
   - id: !extend external_media_player
@@ -286,19 +403,6 @@ script:
           condition:
             media_player.is_announcing: external_media_player
           timeout: 20s
-      # The pair starts about a second later than this speaker's silent copy.
-      # So make the copy longer, or the microphone opens for a follow-up
-      # question while she's still talking.
-      - if:
-          condition:
-            media_player.is_announcing: external_media_player
-          then:
-            - lambda: |-
-                id(external_media_player).make_call()
-                    .set_command(media_player::MEDIA_PLAYER_COMMAND_ENQUEUE)
-                    .set_media_url("${silence_url}")
-                    .set_announcement(true)
-                    .perform();
       - wait_until:
           condition:
             not:
@@ -311,10 +415,44 @@ script:
       - delay: 1s
       - lambda: id(answer_on_pair) = false;
 
+  - id: listen_after_the_pair
+    mode: restart
+    then:
+      - wait_until:
+          condition:
+            and:
+              - not:
+                  voice_assistant.is_running:
+              - not:
+                  media_player.is_announcing: external_media_player
+          timeout: 5min
+      # The pair's answer is music to this speaker. Over other music there's no
+      # telling when it ends, but it's never much later than the silent copy.
+      - delay: !lambda 'return id(music_was_on) ? 1500 : 500;'
+      - if:
+          condition:
+            lambda: return !id(music_was_on);
+          then:
+            - wait_until:
+                condition:
+                  lambda: return id(external_media_player).state != media_player::MEDIA_PLAYER_STATE_PLAYING;
+                timeout: 8s
+      - if:
+          condition:
+            and:
+              - not:
+                  voice_assistant.is_running:
+              - lambda: return !id(satellite1_id).microphone_mute().effectively_muted(millis());
+          then:
+            - voice_assistant.start:
+
   - id: stop_when_nobody_talks
     mode: restart
     then:
-      - delay: !lambda 'return id(woken_at) != 0 && millis() - id(woken_at) < 3000 ? 5000 : 10000;'
+      # After the wake word 5 seconds, after an answer 6, after a question 10
+      - delay: !lambda |-
+          if (id(woken_at) != 0 && millis() - id(woken_at) < 3000) return 5000;
+          return id(listens_by_itself) ? 6000 : 10000;
       - if:
           condition:
             and:

@@ -1,8 +1,9 @@
 // The 3 seconds before a wake, to teach "Hey Melody" with the ones that weren't
 // meant for her (Lana, 2026-12-30). They stay in this speaker's memory. Only when
-// the wake looks false does the speaker offer them to Home Assistant, which answers
-// with an address that works once (melody_link/wake_clips.py in
-// home-assistant-config). What is said after the wake is never in here.
+// the wake looks false, or the room's TV was on, does the speaker offer them to
+// Home Assistant, which answers with an address that works once
+// (melody_link/wake_clips.py in home-assistant-config). What is said after the
+// wake is never in here.
 #pragma once
 
 #include <atomic>

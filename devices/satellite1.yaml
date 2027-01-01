@@ -137,6 +137,23 @@ switch:
       - lambda: wake_clip::enable(true);
     on_turn_off:
       - lambda: wake_clip::enable(false);
+  # Off = the ring shows nothing at all, for a bedroom at night. Saved on the
+  # speaker, because Home Assistant can't keep it dark while it restarts: that's
+  # when the maker's firmware twinkles bright red. See "Status lights" below.
+  - platform: template
+    id: status_lights
+    name: Status lights
+    icon: mdi:led-on
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_state:
+      # The saved state comes back before the ring is ready, and startup draws it anyway
+      - if:
+          condition:
+            lambda: return !id(init_in_progress);
+          then:
+            - script.execute: control_leds
   # Rollback: on = the update entity offers the maker's firmware instead of ours.
   - platform: template
     id: vendor_firmware
@@ -412,6 +429,19 @@ api:
         - script.execute: end_music_override
 
 script:
+  # Status lights. The maker's script picks what the ring shows, and everything
+  # that changes it runs this script again. This comes after it, in the same
+  # moment, so nothing shows in between. Two exceptions: holding the button for 10
+  # seconds still lights the ring, as the warning before a factory reset, and the
+  # "LED Ring" light is for whoever turns that on.
+  - id: !extend control_leds
+    then:
+      - if:
+          condition:
+            lambda: return !id(status_lights).state;
+          then:
+            - light.turn_off: voice_assistant_leds
+
   - id: apply_music_override
     then:
       - if:

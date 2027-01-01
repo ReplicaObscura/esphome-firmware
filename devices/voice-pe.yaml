@@ -33,6 +33,13 @@ packages:
   # The vendor's own factory config (the one their update tile installs).
   # The tag is bumped automatically when Nabu Casa releases a new version.
   vendor: github://esphome/home-assistant-voice-pe/home-assistant-voice.factory.yaml@26.12.0
+  # Home Assistant can show a countdown on the light ring (action ring_countdown).
+  # The build version only hashes this file, so after changing that one, raise the
+  # number here to get an update offer. ring-countdown: 1
+  ring_countdown: !include
+    file: common/ring_countdown.yaml
+    vars:
+      ring_lights: "12"
 
 esphome:
   project:

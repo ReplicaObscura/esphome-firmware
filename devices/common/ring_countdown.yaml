@@ -1,0 +1,120 @@
+# A countdown on the light ring that Home Assistant can start: the ring is full at
+# the beginning and drains until the time is up. Shared by the speakers:
+#
+#   packages:
+#     ring_countdown: !include
+#       file: common/ring_countdown.yaml
+#       vars:
+#         ring_lights: "12"
+#
+# The vendors' firmware decides what the ring shows, one thing at a time. The
+# countdown only takes the place of the last ones on that list (idle, muted, a
+# ticking timer), so a lost connection, the buttons, a ringing timer and the
+# assistant listening or answering still come first, and it's back after them.
+# Against a ticking timer, whichever runs out first shows.
+#
+# The speaker counts by itself. It forgets the countdown when Home Assistant goes
+# away, because it can't know anymore if it's still true.
+
+globals:
+  - id: ring_countdown_end
+    type: uint32_t
+    initial_value: "0"
+  # 0 = no countdown
+  - id: ring_countdown_total
+    type: uint32_t
+    initial_value: "0"
+  - id: ring_countdown_color
+    type: Color
+    initial_value: "Color(255, 255, 255)"
+
+api:
+  actions:
+    # seconds: how long until it's empty, 0 stops it. total: the length of the
+    # whole countdown, for one that's already on its way (0 = the same as seconds).
+    - action: ring_countdown
+      variables:
+        seconds: float
+        total: float
+        red: int
+        green: int
+        blue: int
+      then:
+        - lambda: |-
+            const float length = max(seconds, total);
+            id(ring_countdown_total) = seconds > 0 ? (uint32_t) (length * 1000) : 0;
+            id(ring_countdown_end) = millis() + (uint32_t) (max(seconds, 0.0f) * 1000);
+            id(ring_countdown_color) = Color(red, green, blue);
+        - script.execute: control_leds
+        - script.stop: ring_countdown_over
+        - if:
+            condition:
+              lambda: return seconds > 0;
+            then:
+              - script.execute:
+                  id: ring_countdown_over
+                  length: !lambda return (uint32_t) (seconds * 1000);
+  on_client_disconnected:
+    - if:
+        condition:
+          lambda: return !id(api_id).is_connected();
+        then:
+          - script.stop: ring_countdown_over
+          - lambda: id(ring_countdown_total) = 0;
+
+light:
+  - id: !extend voice_assistant_leds
+    effects:
+      - addressable_lambda:
+          name: Countdown
+          update_interval: 50ms
+          lambda: |-
+            const int32_t left = (int32_t) (id(ring_countdown_end) - millis());
+            const uint32_t total = id(ring_countdown_total);
+            const float lit = (left <= 0 || total == 0) ? 0.0f : ${ring_lights}.0f * left / total;
+            for (int i = 0; i < ${ring_lights}; i++) {
+              it[i] = id(ring_countdown_color) * (uint8_t) clamp(255.0f * (lit - i), 0.0f, 255.0f);
+            }
+
+script:
+  - id: ring_countdown_over
+    mode: restart
+    parameters:
+      length: uint32_t
+    then:
+      - delay: !lambda return length;
+      - lambda: id(ring_countdown_total) = 0;
+      - script.execute: control_leds
+
+  - id: show_ring_countdown
+    then:
+      - light.turn_on:
+          id: voice_assistant_leds
+          brightness: !lambda return max( id(led_ring).current_values.get_brightness() , 0.2f );
+          effect: Countdown
+
+  # These come after the vendor's part of the same script, in the same moment, so
+  # nothing else shows in between.
+  - id: !extend control_leds_voice_assistant_idle_phase
+    then:
+      - if:
+          condition:
+            lambda: return id(ring_countdown_total) != 0;
+          then:
+            - script.execute: show_ring_countdown
+  - id: !extend control_leds_muted_or_silent
+    then:
+      - if:
+          condition:
+            lambda: return id(ring_countdown_total) != 0;
+          then:
+            - script.execute: show_ring_countdown
+  - id: !extend control_leds_timer_ticking
+    then:
+      - if:
+          condition:
+            lambda: |-
+              const int32_t left = (int32_t) (id(ring_countdown_end) - millis());
+              return id(ring_countdown_total) != 0 && left <= (int32_t) id(first_active_timer).seconds_left * 1000;
+          then:
+            - script.execute: show_ring_countdown

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -39,6 +40,8 @@ inline size_t filled = 0;
 inline std::atomic<State> state{State::OFF};
 inline std::atomic<bool> enabled{false};  // the switch
 inline std::string address;
+inline std::string result;  // how the last try went, for Home Assistant. Not read while SENDING.
+inline std::atomic<bool> sent{false};
 
 inline void forget() {
   // Zeros, so that nothing old is left when the switch is off
@@ -101,7 +104,8 @@ inline bool send_all(esp_http_client_handle_t client, const uint8_t *data, size_
   return true;
 }
 
-// In a task of its own, because it can take a few seconds
+// In a task of its own, because it can take a few seconds. A clip that didn't get
+// there stays OFFERED, so that it can be tried again.
 inline void send_task(void *) {
   {
     esp_http_client_config_t config = {};
@@ -110,33 +114,58 @@ inline void send_task(void *) {
     config.timeout_ms = 10000;
     config.crt_bundle_attach = esp_crt_bundle_attach;
     esp_http_client_handle_t client = esp_http_client_init(&config);
+    const char *step = "start";
+    esp_err_t error = ESP_FAIL;
     int status = 0;
     if (client != nullptr) {
       esp_http_client_set_header(client, "Content-Type", "application/octet-stream");
       const size_t oldest = filled == SIZE ? head : 0;
-      if (esp_http_client_open(client, filled) == ESP_OK && send_all(client, buffer + oldest, filled - oldest) &&
-          send_all(client, buffer, oldest) && esp_http_client_fetch_headers(client) >= 0) {
-        status = esp_http_client_get_status_code(client);
+      step = "connect";
+      error = esp_http_client_open(client, filled);
+      if (error == ESP_OK) {
+        step = "send";
+        if (send_all(client, buffer + oldest, filled - oldest) && send_all(client, buffer, oldest)) {
+          step = "answer";
+          if (esp_http_client_fetch_headers(client) >= 0) status = esp_http_client_get_status_code(client);
+        }
       }
       esp_http_client_cleanup(client);
     }
-    if (status == 200) {
-      ESP_LOGI(TAG, "Sent the sound that woke her");
+    sent = status == 200;
+    if (sent) {
+      result = "Sent";
     } else {
-      ESP_LOGW(TAG, "Sending it failed (%d)", status);
+      char text[120];
+      snprintf(text, sizeof(text), "Failed: %s, %s, HTTP %d, %u bytes", step, esp_err_to_name(error), status,
+               static_cast<unsigned>(filled));
+      result = text;
     }
   }
-  forget();
+  if (sent) {
+    forget();
+  } else {
+    state = State::OFFERED;
+  }
   vTaskDelete(nullptr);
 }
+
+inline bool sending() { return state == State::SENDING; }
+// Whether there is a clip that Home Assistant asked for and doesn't have yet
+inline bool waiting() { return state == State::OFFERED; }
 
 inline void send(const std::string &url) {
   State offered = State::OFFERED;
   if (!state.compare_exchange_strong(offered, State::SENDING)) return;
   address = url;
-  if (xTaskCreate(send_task, "wake_clip", 8192, nullptr, 1, nullptr) != pdPASS) {
-    ESP_LOGW(TAG, "No memory to send it");
-    forget();
+  sent = false;
+  // The stack has to be in the chip's own memory, which is scarce while she listens. ESPHome reads
+  // her answers over an encrypted connection with 5 KB.
+  if (xTaskCreate(send_task, "wake_clip", 6144, nullptr, 1, nullptr) != pdPASS) {
+    char text[80];
+    snprintf(text, sizeof(text), "Failed: no memory, largest piece %u",
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+    result = text;
+    state = State::OFFERED;
   }
 }
 

@@ -209,6 +209,10 @@ globals:
     type: bool
     restore_value: no
     initial_value: 'false'
+  - id: wake_clip_tries
+    type: int
+    restore_value: no
+    initial_value: '0'
   # Melody decided that nothing she heard was meant for her.
   - id: not_for_her
     type: bool
@@ -354,6 +358,15 @@ voice_assistant:
           - lambda: id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
           - script.execute: control_leds
 
+# Whether the last false wake reached Home Assistant, and if not, why
+text_sensor:
+  - platform: template
+    id: wake_clip_result
+    name: Last false wake clip
+    icon: mdi:account-voice-off
+    entity_category: diagnostic
+    update_interval: never
+
 media_player:
   - id: !extend external_media_player
     # After the maker's own actions, which turn the music down for every
@@ -388,7 +401,9 @@ api:
       variables:
         url: string
       then:
-        - lambda: wake_clip::send(url);
+        - script.execute:
+            id: send_wake_clip
+            url: !lambda return url;
     # For "stop" during an answer: Music Assistant can't stop an announcement.
     - action: music_silent
       then:
@@ -563,6 +578,32 @@ script:
                 event: esphome.satellite_false_wake
                 data:
                   reason: !lambda return reason;
+
+  # The address works once, for a minute. The first try waits until the voice
+  # assistant is done, because that needs the same memory.
+  - id: send_wake_clip
+    mode: restart
+    parameters:
+      url: string
+    then:
+      - lambda: id(wake_clip_tries) = 0;
+      - while:
+          condition:
+            lambda: return wake_clip::waiting() && id(wake_clip_tries) < 5;
+          then:
+            - delay: 4s
+            - lambda: |-
+                id(wake_clip_tries)++;
+                wake_clip::send(url);
+            - wait_until:
+                condition:
+                  lambda: return !wake_clip::sending();
+                timeout: 30s
+            - lambda: |-
+                if (wake_clip::sending()) return;
+                const std::string text = wake_clip::result + ", try " + std::to_string(id(wake_clip_tries));
+                ESP_LOGI("wake_clip", "%s", text.c_str());
+                id(wake_clip_result).publish_state(text);
 
   # In case the turn never ends, or Home Assistant doesn't want the clip
   - id: forget_wake_clip

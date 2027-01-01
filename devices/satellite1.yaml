@@ -125,7 +125,8 @@ switch:
     optimistic: true
     restore_mode: ALWAYS_OFF
   # The 3 seconds that woke her, for the wake word training, when it looks like
-  # they weren't meant for her. See common/wake_clip.h.
+  # they weren't meant for her, and always when the room's TV is on. See
+  # common/wake_clip.h.
   - platform: template
     id: save_false_wakes
     name: Save false wakes
@@ -181,6 +182,7 @@ micro_wake_word:
   on_wake_word_detected:
     - lambda: |-
         id(woken_at) = millis();
+        id(tv_was_on) = id(hold_listening).state;
         if (wake_word == "Hey Melody") wake_clip::hold();
     - script.execute: forget_wake_clip
 
@@ -230,6 +232,12 @@ globals:
     type: int
     restore_value: no
     initial_value: '0'
+  # The room's TV was on when she woke up. Not read later: an answer nobody asked
+  # for is a good reason to pause the TV.
+  - id: tv_was_on
+    type: bool
+    restore_value: no
+    initial_value: 'false'
   # Melody decided that nothing she heard was meant for her.
   - id: not_for_her
     type: bool
@@ -363,8 +371,15 @@ voice_assistant:
                 - script.execute: play_answer
                 - script.execute: stop_word_during_answer
   on_end:
-    # It was for her, so the sound of the wake goes
-    - lambda: wake_clip::release(false);
+    # She answered, so it was for her and the sound of the wake goes. Unless the TV
+    # was on: she answers that too at times, so Lana can mark those (2027-01-01).
+    - if:
+        condition:
+          lambda: return id(tv_was_on);
+        then:
+          - script.execute: offer_tv_wake
+        else:
+          - lambda: wake_clip::release(false);
   on_error:
     - lambda: if (code == "stt-no-text-recognized") id(offer_wake_clip).execute("nobody_talked");
     # Nobody talked to her, so no red light
@@ -609,6 +624,22 @@ script:
                 data:
                   reason: !lambda return reason;
 
+  # After the answer has been heard, because the clip and the answer need the same
+  # memory and network. Does nothing when the clip was already offered.
+  - id: offer_tv_wake
+    mode: restart
+    then:
+      # on_tts_end may still have to run
+      - delay: 1s
+      - wait_until:
+          condition:
+            lambda: |-
+              const auto response = voice_assistant_access::response(id(va));
+              return response != voice_assistant::MediaPlayerResponseState::URL_SENT &&
+                     response != voice_assistant::MediaPlayerResponseState::PLAYING;
+          timeout: 60s
+      - lambda: id(offer_wake_clip).execute("tv_on");
+
   # The address works once, for a minute. The first try waits until the voice
   # assistant is done, because that needs the same memory.
   - id: send_wake_clip
@@ -647,7 +678,7 @@ script:
               voice_assistant.is_running:
           then:
             - lambda: wake_clip::release(false);
-      - delay: 87s
+      - delay: 147s
       - lambda: wake_clip::release(true);
 
   - id: stop_when_nobody_talks

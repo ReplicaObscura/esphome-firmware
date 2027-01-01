@@ -157,9 +157,10 @@ switch:
   # The maker's own switch behind a ringing timer, which they keep to themselves.
   # Shown here, Home Assistant knows when a timer rings and when somebody stopped
   # it ("stop", the wake word or the button), can stop it too, and can ring one.
-  # Its start is replaced. The maker's own counts 15 minutes from every ring, also
-  # when that one was stopped, so it could cut the next ring short. To Home
-  # Assistant that would look like somebody stopped it.
+  # Its start is replaced, for two reasons. The maker's own counts 15 minutes from
+  # every ring, also when that one was stopped, so it could cut the next ring short,
+  # and to Home Assistant that would look like somebody stopped it. And it puts the
+  # player on repeat, so an announcement during a ring would be repeated instead.
   - id: !extend timer_ringing
     name: Timer ringing
     icon: mdi:timer-alert
@@ -178,7 +179,7 @@ switch:
                 id: media_mixing_input
                 decibel_reduction: 20
                 duration: 0.0s
-            - script.execute: ring_timer
+            - script.execute: keep_ringing
       - script.execute: control_leds
       - script.execute: stop_ringing_later
   # Set by Home Assistant, for a room where something is being recorded: a timer
@@ -477,6 +478,35 @@ script:
             lambda: return !id(status_lights).state;
           then:
             - light.turn_off: voice_assistant_leds
+
+  # Plays the sound again and again until the switch goes off. Announcements get
+  # their turn in between.
+  - id: keep_ringing
+    mode: restart
+    then:
+      - script.execute:
+          id: play_sound
+          priority: true
+          sound_file: timer_finished_sound
+      - while:
+          condition:
+            switch.is_on: timer_ringing
+          then:
+            - delay: 300ms
+            - wait_until:
+                condition:
+                  not:
+                    media_player.is_announcing: external_media_player
+                timeout: 60s
+            - delay: 500ms
+            - if:
+                condition:
+                  switch.is_on: timer_ringing
+                then:
+                  - script.execute:
+                      id: play_sound
+                      priority: false
+                      sound_file: timer_finished_sound
 
   - id: stop_ringing_later
     mode: restart

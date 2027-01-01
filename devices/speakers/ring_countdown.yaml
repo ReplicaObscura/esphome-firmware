@@ -3,9 +3,12 @@
 #
 #   packages:
 #     ring_countdown: !include
-#       file: common/ring_countdown.yaml
+#       file: speakers/ring_countdown.yaml
 #       vars:
 #         ring_lights: "12"
+#
+# Not in common/, because the Bluetooth proxies' version covers everything there:
+# a change here would offer all of them an update.
 #
 # The vendors' firmware decides what the ring shows, one thing at a time. The
 # countdown only takes the place of the last ones on that list (idle, muted, a

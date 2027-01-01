@@ -37,7 +37,7 @@ packages:
   # The build version only hashes this file, so after changing that one, raise the
   # number here to get an update offer. ring-countdown: 1
   ring_countdown: !include
-    file: common/ring_countdown.yaml
+    file: speakers/ring_countdown.yaml
     vars:
       ring_lights: "12"
 

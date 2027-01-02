@@ -16,6 +16,10 @@ substitutions:
   vendor_manifest: https://raw.githubusercontent.com/FutureProofHomes/Documentation/refs/heads/main/manifest.json
   # The maker's components, from the same release as the packages below.
   ext_comp_repo_ref: v0.3.0
+  # A timer rings with Melody's own tune, Knock knock (Lana 2027-01-01). Made by
+  # scripts/gen_timer_rings.py in the Home Assistant config. The build version only
+  # hashes this file, so a new sound needs a new file name to get an update offer.
+  timer_finished_sound_file: sounds/timer_knock_knock.flac
 
 packages:
   # From the maker's config/satellite1.yaml, which can't be used as a remote

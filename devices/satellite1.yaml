@@ -16,6 +16,10 @@ substitutions:
   vendor_manifest: https://raw.githubusercontent.com/FutureProofHomes/Documentation/refs/heads/main/manifest.json
   # The maker's components, from the same release as the packages below.
   ext_comp_repo_ref: v0.3.0
+  # A timer rings with Melody's own tune, Knock knock (Lana 2027-01-01). Made by
+  # scripts/gen_timer_rings.py in the Home Assistant config. The build version only
+  # hashes this file, so a new sound needs a new file name to get an update offer.
+  timer_finished_sound_file: sounds/timer_knock_knock.flac
 
 packages:
   # From the maker's config/satellite1.yaml, which can't be used as a remote
@@ -155,6 +159,43 @@ switch:
             lambda: return !id(init_in_progress);
           then:
             - script.execute: control_leds
+  # The maker's own switch behind a ringing timer, which they keep to themselves.
+  # Shown here, Home Assistant knows when a timer rings and when somebody stopped
+  # it ("stop", the wake word or the button), can stop it too, and can ring one.
+  # Its start is replaced, for two reasons. The maker's own counts 15 minutes from
+  # every ring, also when that one was stopped, so it could cut the next ring short,
+  # and to Home Assistant that would look like somebody stopped it. And it puts the
+  # player on repeat, so an announcement during a ring would be repeated instead.
+  - id: !extend timer_ringing
+    name: Timer ringing
+    icon: mdi:timer-alert
+    internal: false
+    on_turn_on: !remove
+    on_turn_off:
+      - script.stop: stop_ringing_later
+  - id: !extend timer_ringing
+    on_turn_on:
+      - micro_wake_word.enable_model: stop
+      - if:
+          condition:
+            switch.is_off: silent_timers
+          then:
+            - mixer_speaker.apply_ducking:
+                id: media_mixing_input
+                decibel_reduction: 20
+                duration: 0.0s
+            - script.execute: keep_ringing
+      - script.execute: control_leds
+      - script.execute: stop_ringing_later
+  # Set by Home Assistant, for a room where something is being recorded: a timer
+  # only shows on the light ring.
+  - platform: template
+    id: silent_timers
+    name: Silent timers
+    icon: mdi:bell-off
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
   # Rollback: on = the update entity offers the maker's firmware instead of ours.
   - platform: template
     id: vendor_firmware
@@ -486,6 +527,41 @@ script:
             lambda: return !id(status_lights).state;
           then:
             - light.turn_off: voice_assistant_leds
+
+  # Plays the sound again and again until the switch goes off. Announcements get
+  # their turn in between.
+  - id: keep_ringing
+    mode: restart
+    then:
+      - script.execute:
+          id: play_sound
+          priority: true
+          sound_file: timer_finished_sound
+      - while:
+          condition:
+            switch.is_on: timer_ringing
+          then:
+            - delay: 300ms
+            - wait_until:
+                condition:
+                  not:
+                    media_player.is_announcing: external_media_player
+                timeout: 60s
+            - delay: 500ms
+            - if:
+                condition:
+                  switch.is_on: timer_ringing
+                then:
+                  - script.execute:
+                      id: play_sound
+                      priority: false
+                      sound_file: timer_finished_sound
+
+  - id: stop_ringing_later
+    mode: restart
+    then:
+      - delay: 15min
+      - switch.turn_off: timer_ringing
 
   - id: apply_music_override
     then:

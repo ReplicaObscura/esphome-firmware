@@ -335,13 +335,19 @@ voice_assistant:
         if (id(wrapped_up) && (said.find(" never mind ") != std::string::npos || said.find(" nevermind ") != std::string::npos))
           id(offer_wake_clip).execute("never_mind");
   on_tts_start:
-    # Keeps ESPHome from playing the answer. Announcements don't come by here.
+    # Keeps ESPHome from playing the answer. Something that Home Assistant says by
+    # itself (assist_satellite.announce and start_conversation) comes by here too,
+    # but outside a turn, and ESPHome plays that.
     # NOT_FOR_ME is what her instructions (prompts/melody.jinja in
     # home-assistant-config) have her write when a TV or a talk nearby woke her.
     - lambda: |-
+        id(answer_is_ours) = id(va).is_running();
+        if (!id(answer_is_ours)) {
+          id(listens_by_itself_next) = x.empty() || x.back() != '?';
+          return;
+        }
         id(not_for_her) = x.find("NOT_FOR_ME") != std::string::npos;
         if (id(not_for_her)) id(offer_wake_clip).execute("not_for_her");
-        id(answer_is_ours) = true;
         voice_assistant_access::started_streaming(id(va)) = true;
   on_tts_end:
     - if:
@@ -370,6 +376,11 @@ voice_assistant:
               else:
                 - script.execute: play_answer
                 - script.execute: stop_word_during_answer
+        else:
+          # start_conversation listens next, also while the TV is on: whether that's a
+          # good moment is up to Home Assistant (script.satellite_listen there)
+          - lambda: |-
+              id(listens_by_itself_next) = id(listens_by_itself_next) && voice_assistant_access::continue_conversation(id(va));
   on_end:
     # She answered, so it was for her and the sound of the wake goes. Unless the TV
     # was on: she answers that too at times, so Lana can mark those (2027-01-01).

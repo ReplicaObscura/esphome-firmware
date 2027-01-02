@@ -280,6 +280,11 @@ globals:
     type: bool
     restore_value: no
     initial_value: 'false'
+  # Home Assistant started a conversation without words, only to have her listen.
+  - id: nothing_to_say
+    type: bool
+    restore_value: no
+    initial_value: 'false'
   # The next time, or this time, she listens by herself, without having asked.
   - id: listens_by_itself_next
     type: bool
@@ -372,13 +377,20 @@ voice_assistant:
         if (id(wrapped_up) && (said.find(" never mind ") != std::string::npos || said.find(" nevermind ") != std::string::npos))
           id(offer_wake_clip).execute("never_mind");
   on_tts_start:
-    # Keeps ESPHome from playing the answer. Announcements don't come by here.
+    # Keeps ESPHome from playing the answer. Something that Home Assistant says by
+    # itself (assist_satellite.announce and start_conversation) comes by here too,
+    # but outside a turn, and ESPHome plays that.
     # NOT_FOR_ME is what her instructions (prompts/melody.jinja in
     # home-assistant-config) have her write when a TV or a talk nearby woke her.
     - lambda: |-
+        id(answer_is_ours) = id(va).is_running();
+        if (!id(answer_is_ours)) {
+          id(nothing_to_say) = x.empty();
+          id(listens_by_itself_next) = x.empty() || x.back() != '?';
+          return;
+        }
         id(not_for_her) = x.find("NOT_FOR_ME") != std::string::npos;
         if (id(not_for_her)) id(offer_wake_clip).execute("not_for_her");
-        id(answer_is_ours) = true;
         voice_assistant_access::started_streaming(id(va)) = true;
   on_tts_end:
     - if:
@@ -407,6 +419,24 @@ voice_assistant:
               else:
                 - script.execute: play_answer
                 - script.execute: stop_word_during_answer
+        else:
+          # start_conversation listens next, also while the TV is on: whether that's a
+          # good moment is up to Home Assistant (script.satellite_listen there)
+          - lambda: |-
+              id(listens_by_itself_next) = id(listens_by_itself_next) && voice_assistant_access::continue_conversation(id(va));
+          # Without words it only opens the microphone. Waiting for the silence that comes along took
+          # 2 seconds, with the ring already lit as if she listened, so Lana talked too early (2027-01-01)
+          - if:
+              condition:
+                lambda: return id(nothing_to_say) && voice_assistant_access::continue_conversation(id(va));
+              then:
+                - lambda: |-
+                    voice_assistant_access::response(id(va)) = voice_assistant::MediaPlayerResponseState::FINISHED;
+                    id(external_media_player).make_call().set_command(media_player::MEDIA_PLAYER_COMMAND_STOP).set_announcement(true).perform();
+                    // Dark until the microphone is on
+                    id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
+                - script.stop: activate_stop_word_once
+                - script.execute: control_leds
   on_end:
     # She answered, so it was for her and the sound of the wake goes. Unless the TV
     # was on: she answers that too at times, so Lana can mark those (2027-01-01).

@@ -23,7 +23,7 @@ it with one tap, like the stock firmware.
 - Feed: `https://replicaobscura.github.io/esphome-firmware/<name>/manifest.json`
 - Version: `<vendor tag>-<hash of the device file>` (Satellite1: and the wake word files).
 - `devices/speakers/ring_countdown.yaml`: a countdown on the light ring that Home Assistant can
-  start (action `ring_countdown`). On the Voice PE so far.
+  start (action `ring_countdown`). On the Voice PE and the Satellite1.
 - Rollback: turn on the device's hidden "Stock firmware updates" switch;
   the update entity then offers the stock vendor firmware.
 

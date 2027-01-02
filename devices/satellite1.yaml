@@ -40,6 +40,14 @@ packages:
   # The tag is bumped automatically when the maker releases a new version.
   vendor: github://FutureProofHomes/Satellite1-ESPHome/config/satellite1.base.yaml@v0.3.0
   vendor_components: github://FutureProofHomes/Satellite1-ESPHome/config/common/components.external.yaml@v0.3.0
+  # Home Assistant can show a countdown on the light ring (action ring_countdown).
+  # Not while "Status lights" is off. The build version doesn't cover this file, so
+  # after changing it, raise the number here to get an update offer.
+  # ring-countdown: 1
+  ring_countdown: !include
+    file: speakers/ring_countdown.yaml
+    vars:
+      ring_lights: "24"
 
 esphome:
   project:
